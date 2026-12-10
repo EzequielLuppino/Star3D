@@ -307,12 +307,15 @@ static void stream_decode(const u8* src, u32 frames, s16* out, s32* hist) {
     hist[1] = h2;
 }
 
+static volatile bool sStreamQuit;
+
 static void stream_thread(void* arg) {
     (void)arg;
     crash_install_handler();
     t_thread_slot = THREAD_SLOT_HELPER;
     for (;;) {
         LightEvent_Wait(&sStreamIoEvent);
+        if (sStreamQuit) return;
         LightLock_Lock(&sStreamIoLock);
         stream_fill();
         LightLock_Unlock(&sStreamIoLock);
@@ -336,8 +339,8 @@ static void stream_init(void) {
     // the I/O
     s32 priority = 0x30;
     svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
-    if (core1_init()) sStreamThread = threadCreate(stream_thread, NULL, 16 * 1024, priority - 1, 1, true);
-    if (!sStreamThread) sStreamThread = threadCreate(stream_thread, NULL, 16 * 1024, priority - 1, -2, true);
+    if (core1_init()) sStreamThread = threadCreate(stream_thread, NULL, 16 * 1024, priority - 1, 1, false);
+    if (!sStreamThread) sStreamThread = threadCreate(stream_thread, NULL, 16 * 1024, priority - 1, -2, false);
     if (!sStreamThread) LOG_ERROR("audio", "cannot create the stream reader thread");
 }
 
@@ -575,4 +578,30 @@ void port_audio_stream_reset(void) {
     sStreamPlayState = AI_STREAM_STOP;
     sStreamTrigger = 0;
     sStreamSamplesPlayed = 0;
+}
+
+// --- Exit --------------------------------------------------------------------
+
+// Stop the audio threads and give the DSP back. Nothing did this before: the
+// process ended with the threads mixing and the DSP component still running
+// (OPEN_BUGS.md bug 20). A thread that does not stop keeps the DSP: calling
+// ndsp after ndspExit would crash
+bool port_musyx_stop_thread(void);  // musyx_soft_3ds.c
+
+void port_audio_shutdown(void) {
+    if (!sNdsp) return;
+    ndspSetCallback(NULL, NULL);
+    bool mixer = port_musyx_stop_thread(), stream = true;
+    if (sStreamThread) {
+        sStreamQuit = true;
+        LightEvent_Signal(&sStreamIoEvent);
+        stream = threadJoin(sStreamThread, 1000000000ULL) == 0;
+    }
+    if (!mixer || !stream) {
+        LOG_WARN("audio", "exit: %s%s still running, DSP not released", mixer ? "" : "mixer ", stream ? "" : "stream reader");
+        return;
+    }
+    sNdsp = false;
+    ndspExit();
+    LOG_WARN("audio", "exit: audio threads stopped, DSP released");
 }

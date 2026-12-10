@@ -692,4 +692,9 @@ void port_musyx_after_restore(void) {
         }
     }
 }
+
+// At exit (audio_3ds.c port_audio_shutdown): the optional core 1 tick thread has
+// no way to stop, so the DSP is only released without it
+bool port_musyx_stop_thread(void) { return sTickThread == NULL; }
+
 #endif

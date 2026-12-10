@@ -358,15 +358,19 @@ void port_os_init(void) {
 void* port_mem1_base(void) { return sMem1; }
 
 void probe_shutdown(void);  // probe_3ds.c
+void port_audio_shutdown(void);  // audio_3ds.c
+void worker_shutdown(void);  // worker.c
 void stereo_auto_shutdown(void);  // stereo_auto_3ds.c
 
 void port_shutdown_and_exit(int code) {
-    LOG_INFO("os", "shutting down (code %d)", code);
+    LOG_WARN("os", "shutting down (code %d)", code);  // WARN: also with Logging off
     stereo_auto_shutdown();  // Restore + save the boot quality settings
     netsrv_shutdown();  // socExit: release the listener for the next boot
     watchdog_stop();
     probe_shutdown();  // S3D_PROBE sampler thread (probe_3ds.c)
     gxrec_shutdown();  // Render thread off before the GPU state goes away
+    port_audio_shutdown();  // Audio threads, DSP
+    worker_shutdown();
     // An overlapped frame end leaves the frame open (its boundary is recorded
     // after input, where START+SELECT and aptMainLoop exit): citro3d panics
     // when targets are deleted inside a frame

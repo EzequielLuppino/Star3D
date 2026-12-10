@@ -135,13 +135,24 @@ static void fill(void) {
     }
 }
 
+static volatile bool sQuit;
+
 static void mixer_thread(void* arg) {
     (void)arg;
     crash_install_handler();
     for (;;) {
         LightEvent_Wait(&sEvent);
+        if (sQuit) return;
         fill();
     }
+}
+
+// At exit, before ndspExit: false = the thread is still running
+bool port_musyx_stop_thread(void) {
+    if (!sThread) return true;
+    sQuit = true;
+    LightEvent_Signal(&sEvent);
+    return threadJoin(sThread, 1000000000ULL) == 0;
 }
 
 // After sndInit (fhMusyxStartOutput)
@@ -175,7 +186,7 @@ void port_musyx_start_output(void) {
     static const int cores[] = { 3, 2, -2 };
     for (unsigned i = 0; i < sizeof(cores) / sizeof(cores[0]) && !sThread; i++) {
         if (cores[i] == 2 && !cfg_bool("S3D_USE_CORE2", true)) continue;
-        sThread = threadCreate(mixer_thread, NULL, 64 * 1024, 0x18, cores[i], true);
+        sThread = threadCreate(mixer_thread, NULL, 64 * 1024, 0x18, cores[i], false);
         if (sThread) sThreadCore = cores[i] < 0 ? 0 : cores[i];
     }
     if (!sThread) LOG_WARN("musyx", "no mixer thread: mixing in the ndsp callback");
