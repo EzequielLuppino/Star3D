@@ -182,7 +182,7 @@ static float s_eye_stereo[2][4];
 // 2 safe (1x, default), 3 extra (1.5x), 4 unlimited (old behaviour)
 static const float s_eye_clamp_c[5] = { 0.0f, 0.5f, 1.0f, 1.5f, 1e6f };
 static float s_eye_c = 1.0f;       // The current C
-static bool s_stereo_ztest = true; // S3D_STEREO_ZTEST: per-eye occlusion of z-off glows (bug 44)
+static int s_stereo_ztest = 1;     // S3D_STEREO_ZTEST: per-eye occlusion of z-off glows (bug 44); 2 = the old, reversed test
 static int s_scissor[4];           // Left, top, right, bottom of one eye
 static bool s_raw_draw;            // gx_render_clear_efb_rect: own projection, no scissor
 static bool s_discard;             // gx_draw_discard: draws are dropped, state still applies
@@ -318,7 +318,7 @@ void gx_render_init(void) {
     if (clamp < 0) clamp = 0;
     if (clamp > 4) clamp = 4;
     s_eye_c = s_eye_clamp_c[clamp];
-    s_stereo_ztest = cfg_bool("S3D_STEREO_ZTEST", true);
+    s_stereo_ztest = cfg_int("S3D_STEREO_ZTEST", 1);
 
     // 8x8 white texture bound when a texture is missing
     C3D_TexInit(&s_white_tex, 8, 8, GPU_RGBA8);
@@ -1053,7 +1053,7 @@ void gx_render_frame_begin(void) {
             if (clamp < 0) clamp = 0;
             if (clamp > 4) clamp = 4;
             s_eye_c = s_eye_clamp_c[clamp];
-            s_stereo_ztest = cfg_bool("S3D_STEREO_ZTEST", true);
+            s_stereo_ztest = cfg_int("S3D_STEREO_ZTEST", 1);
             s_tex_lod_bias = cfg_int("S3D_TEX_LODBIAS_X4", 0) / 4.0f;
             s_rt_dedup = cfg_int("S3D_RT_DEDUP", 5);
             g_rt_memo = cfg_int("S3D_RT_MEMO", 15);
@@ -2756,9 +2756,12 @@ static void apply_pixel_state(void) {
     // panels) must keep drawing over the scene as the game intended -
     // testing them made the icemountain light pools blaze through their
     // cover (bug 44 follow-up). Mono stays GPU_ALWAYS (the GameCube look).
+    // LEQUAL in GX terms, so mirrored like every other test (depth_func). It
+    // was a raw GPU_LEQUAL until 2026-12-10, which passed only BEHIND what was
+    // drawn: no stars in 3D (the empty sky holds the farthest depth).
     if (s_eyes == 2 && s_stereo_ztest && g_gx.proj_type == GX_PERSPECTIVE && !px->z_enable &&
         px->blend_mode == GX_BM_BLEND && px->blend_dst == GX_BL_ONE) {
-        C3D_DepthTest(true, GPU_LEQUAL, mask & ~GPU_WRITE_DEPTH);
+        C3D_DepthTest(true, s_stereo_ztest == 2 ? GPU_LEQUAL : depth_func(GX_LEQUAL), mask & ~GPU_WRITE_DEPTH);
     } else {
         C3D_DepthTest(true, px->z_enable ? depth_func(px->z_func) : GPU_ALWAYS, mask);
     }
