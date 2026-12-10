@@ -4635,7 +4635,31 @@ the title; GPU about 3 ms heavier than the 492-draw one), lean shaders on:
 the frame up (`gx.wait_gpu_prev` 0), yet `rt.replay` is 41 ms frozen and 43 ms
 with the game running (21.9 fps): about 70 us for each of the 581 draws. 30 fps
 needs both the GPU and the render thread under 33 ms.
+(Corrected below: about 10 ms of that was the star field, which this scene
+draws in full and the menu-loaded daytime scene does not.)
 
 Building it also needs the distant draws finished before any near one (the game
 mixes them), a colour and depth copy with a shift, and an answer for blended
 draws and the screen edge.
+
+### Stars: points outside the view (S3D_POINT_CULL, 2026-12-10)
+
+S3D_DLCALL_PROFILE=1 + S3D_PROBE=2 on the 580-draw scene: `gx.dl.uncached` was
+9.8 of the render thread's 41 ms. It was drawSkyStars: 92 lists of 50 GX_POINTS
+on a sphere around the camera. Points are expanded to quads from the current
+matrices, so the lists are never cached (`dl.uncacheable`, then `dl.dynamic`
+92/frame), and every star was decoded and expanded in view or not.
+gx_vtx.c `cull_points` now drops the ones outside the view first (3890 of 4600
+here); the rest take the old path. The scene loaded from the title draws all 92
+lists, the menu-loaded daytime one 16 (the large stars): that is the 578 / 492
+draw difference noted above.
+
+| S3D_POINT_CULL, frozen | 0: frame / GPU | 1: frame / GPU |
+|---|---|---|
+| normal 3D | 52.6 / 47.8 | 48.6 / 44.3 |
+| FAR2=400 | 44.5 / 37.8 | 40.1 / 35.0 |
+| FAR2=1 | 43.0 / 31.6 | 37.5 / 28.5 |
+
+`rt.replay` with FAR2=1: 41 -> 35.8 ms, still with the 92 star draws in it.
+Next by size in that profile: state setup per list (`prepare`) 7.4 ms, cached
+draw submission 8.3 ms, uniforms 3.0 ms.

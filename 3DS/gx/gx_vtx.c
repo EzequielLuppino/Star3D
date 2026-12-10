@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "config.h"
 #include "gx_diag.h"
 #include "gx_internal.h"
 #include "log.h"
@@ -514,6 +515,50 @@ static int layout_size(u8 vtxfmt) {
     return s_layout_size[vtxfmt];
 }
 
+// Points outside the view are dropped before the full decode and the expansion
+// to quads (S3D_POINT_CULL, live). The night sky is 92 lists of 50 points all
+// around the camera, about 10 ms a frame on the render thread, most of it for
+// stars nobody sees. Copies the points that stay to out, returns how many, or
+// -1 when the layout is not the simple one (direct attributes, one matrix).
+// The margin covers the wide screen (clip x up to 1.25), the other eye's
+// parallax and the point's own size
+#define POINT_CULL_MAX 1024
+#define POINT_CULL_BYTES 32
+static int cull_points(const AttrDecoder* layout, int nattr, int vsize, const u8* data, u32 count, u8* out) {
+    if (g_gx.proj_type != GX_PERSPECTIVE || count > POINT_CULL_MAX || vsize > POINT_CULL_BYTES) return -1;
+    const AttrDecoder* pos = NULL;
+    u32 pos_off = 0, off = 0;
+    for (int i = 0; i < nattr; i++) {
+        if (layout[i].desc != GX_DIRECT || layout[i].attr < GX_VA_POS) return -1;
+        if (layout[i].attr == GX_VA_POS) {
+            pos = &layout[i];
+            pos_off = off;
+        }
+        off += layout[i].size;
+    }
+    if (!pos) return -1;
+    float vw = fabsf(g_gx.viewport[2]), vh = fabsf(g_gx.viewport[3]);
+    if (vw < 1.0f || vh < 1.0f) return -1;
+    float half = g_gx.point_size / 12.0f;
+    float lx = 1.5f + 2.0f * half / vw, ly = 1.2f + 2.0f * half / vh;
+    const float* p = g_gx.proj;
+    int cs = comp_size(pos->type), kept = 0;
+    GxOutVertex v;
+    v.pos[2] = 0.0f;
+    v.idx[0] = g_gx.current_pn_mtx < 30 ? g_gx.current_pn_mtx : 0;
+    for (u32 i = 0; i < count; i++, data += vsize) {
+        const u8* src = data + pos_off;
+        for (int c = 0; c < pos->ncomp; c++) v.pos[c] = read_comp(src + c * cs, pos->type, false) * pos->scale;
+        float e[3];
+        lp_view_pos(&v, e);
+        float w = -e[2];
+        if (w <= 1e-4f || fabsf(p[0] * e[0] + p[1] * e[2]) > lx * w || fabsf(p[2] * e[1] + p[3] * e[2]) > ly * w) continue;
+        memcpy(out + kept * vsize, data, vsize);
+        kept++;
+    }
+    return kept;
+}
+
 void gx_vtx_draw_stream(GXPrimitive prim, u8 vtxfmt, u16 count, const u8* data, u32 size, u32* consumed) {
     layout_size(vtxfmt);
     const AttrDecoder* layout = s_layouts[vtxfmt];
@@ -539,6 +584,18 @@ void gx_vtx_draw_stream(GXPrimitive prim, u8 vtxfmt, u16 count, const u8* data, 
         if (s_rec) {
             gx_dlrec_fail(s_rec);
             return;
+        }
+        static int cull = 1;
+        CFG_LIVE(cull, cfg_int("S3D_POINT_CULL", 1));
+        if (cull && prim == GX_POINTS) {
+            static u8 s_kept[POINT_CULL_MAX * POINT_CULL_BYTES];
+            int kept = cull_points(layout, nattr, vsize, data, count, s_kept);
+            if (kept >= 0) {
+                PROF_COUNT("gx.points_culled", count - kept);
+                if (!kept) return;
+                count = (u16)kept;
+                data = s_kept;
+            }
         }
         if (count > LP_MAX_VERTS) {
             LOG_ONCE(LOG_LEVEL_WARN, "gx", "line/point primitive with %u vertices truncated", count);
