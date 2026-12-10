@@ -16,11 +16,14 @@ s|^    ff = 1.333333f;$|    ff = 2.0f;|
 int port_map_sort(void);\
 void mapSortAdd(struct MapBlockData* block, float rowF, float colF);\
 void mapSortFlush(void);
+/^void renderSceneGeometry(u8 renderType, s8\* order) {$/i\
+int port_skip_map(int pass);  /* port/lod_3ds.c */
 /^void renderSceneGeometry(u8 renderType, s8\* order) {$/,/^}/{
 s|^    layer = 4;$|    int fhSort = renderType == 0 \&\& port_map_sort() > 0;\
     mapDedupBegin(renderType);\
 &|
-s|^                    renderMapBlock(block, renderType);$|                    if (fhSort) mapSortAdd(block, rowF, colF);\
+s|^                    renderMapBlock(block, renderType);$|                    if (port_skip_map(renderType)) continue;\
+                    if (fhSort) mapSortAdd(block, rowF, colF);\
                     else renderMapBlock(block, renderType);|
 s|^    } while (layer >= 0);$|&\
     if (fhSort) mapSortFlush();\

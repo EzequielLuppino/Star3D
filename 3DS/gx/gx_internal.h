@@ -483,15 +483,18 @@ bool gx_frame_is_active(void);
 const GxUnitMap* gx_render_prepare(void);  // Applies dirty state, returns unit map
 const GxUnitMap* gx_render_unit_map(void);  // The unit map as is (no state applied)
 u32 gx_render_census_key(void);  // Material key of the last state census (S3D_STATE_CENSUS)
-void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u16* indices, u32 index_count);
+// gpu_delta: bytes from the list's linear block to its VRAM mirror, 0 for none (gx_dlcache.c)
+void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u16* indices, u32 index_count,
+                           ptrdiff_t gpu_delta);
 void gx_render_draw_cached_packed(const void* owner, const GxPackedVertex* verts, const u16* indices, u32 index_count, float pos_scale,
-                                  float tc_scale);
+                                  float tc_scale, ptrdiff_t gpu_delta);
 void gx_render_draw_cached_dynamic(const GxOutVertex* verts, const GxDynVertex* dyn, const u16* indices,
-                                   u32 index_count);
+                                   u32 index_count, ptrdiff_t gpu_delta);
 void gx_render_draw_cached_dynamic16(const GxOutVertex* verts, const GxDyn16Vertex* dyn, const u16* indices,
-                                     u32 index_count, float pos_scale);
+                                     u32 index_count, float pos_scale, ptrdiff_t gpu_delta);
 void* gx_render_alloc_dynamic(u32 bytes);
 u32 gx_render_frame_number(void);
+extern float g_gx_draw_w;  // Nearest view distance of the cached draw being submitted, 0 = unknown
 bool gx_render_dumping(void);  // Capture ID pass / batch dump frame
 
 // GPU fence (gx_init.c, PIPELINE_PLAN.md). With S3D_GPU_PIPELINE the GPU can
@@ -501,6 +504,10 @@ bool gx_render_dumping(void);  // Capture ID pass / batch dump frame
 bool gx_gpu_frame_done(u32 frame);
 void gx_gpu_free_linear(void* p, u32 last_used);         // linearFree once frame last_used is done
 void gx_gpu_free_tex(const C3D_Tex* tex, u32 last_used);  // C3D_TexDelete once done (struct copied)
+void gx_gpu_free_vram(void* p, u32 last_used);           // vramFree once frame last_used is done
+bool gx_copy_queue_take(int entries);  // Reserve GX queue entries from this frame's copy budget (gx_copy.c)
+u32 gx_vram_pending_targets(void);   // VRAM still owed to targets made on first use (gx_init.c)
+void gx_dlcache_vram_frame(void);      // Render frame begin: copy hot cached lists into VRAM (S3D_DL_VRAM)
 void gx_gpu_wait_idle(void);  // Wait for all submitted GPU work, then free what it released
 bool gx_gpu_reclaim(void);    // Out of memory: wait for the GPU and free deferred memory (true if any)
 bool gx_gpu_pipelined(void);  // The current frame overlaps the previous one on the GPU

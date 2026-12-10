@@ -143,6 +143,19 @@ typedef struct {
     void* bt_mem;
     u16* bt_idx;
     u32 trust_until;  // Content hashes skipped until this frame (S3D_DL_TRUST)
+    // VRAM mirror of mem (S3D_DL_VRAM): the GPU fetches vertices ~40% faster
+    // from VRAM than from FCRAM (MULTICORE_PLAN.md, vertex bench). The GPU
+    // reads the mirror once the frame that queued its copy is done; the CPU
+    // keeps using mem
+    void* vram;
+    u32 mem_bytes;   // Size of mem
+    float bs[4];     // Bounding sphere of the recorded positions (model space), w = radius
+    u8 bs_mtx;       // Position matrix row of the first vertex
+    u32 vram_frame;  // Render frame whose queue holds the copy
+    u32 vram_seen;   // Last frame counted in vram_heat
+    u16 vram_heat;   // Frames this entry was drawn in, towards promotion
+    bool vram_ready;
+    bool vram_queued;  // In s_vq, waiting for a copy
 } DlEntry;
 
 struct DlRecorder {
@@ -166,6 +179,7 @@ struct DlRecorder {
 };
 
 static DlEntry s_entries[DLCACHE_SLOTS];
+static void vram_drop(DlEntry* e);
 static u32 s_cache_bytes;
 static u32 s_table_full, s_pool_resets, s_rehashes, s_rehash_dropped;
 static u32 s_slot_evicts, s_cold_drops, s_last_pool_reset;
@@ -386,6 +400,8 @@ void gx_dlrec_array(DlRecorder* rec, int attr) {
 // (gx_gpu_free_linear, gx_init.c)
 static void free_entry(DlEntry* e) {
     gx_water_tess_invalidate(e);  // Its cached tessellations key on this entry
+    vram_drop(e);
+    e->vram_heat = 0;
     if (e->mem) gx_gpu_free_linear(e->mem, e->last_used);
     if (e == s_dlb.e) {  // Not expected: held entries were used this frame
         PROF_COUNT("dlb.dropped", 1);
@@ -710,6 +726,8 @@ static void weld_stats(DlEntry* e, const DlRecorder* rec) {
 }
 
 // Move the recording into linear memory as the entry's contents
+static void entry_sphere(DlEntry* e, const DlRecorder* rec);
+
 static bool store_recording(DlEntry* e, const DlRecorder* rec) {
     int pos_frac = 0, tc_frac = 0;
     bool packed = !e->no_pack && can_pack(rec, &pos_frac, &tc_frac);
@@ -744,7 +762,10 @@ static bool store_recording(DlEntry* e, const DlRecorder* rec) {
         return false;
     }
 
+    vram_drop(e);  // Normally gone with free_entry already
+    e->vram_heat = 0;
     e->mem = mem;
+    e->mem_bytes = bytes;
     e->verts = packed ? NULL : mem;
     e->pverts = packed ? mem : NULL;
     e->indices = (u16*)((u8*)mem + vbytes);
@@ -765,6 +786,7 @@ static bool store_recording(DlEntry* e, const DlRecorder* rec) {
     e->op_count = rec->op_count;
     e->vcount = rec->vcount;
     weld_stats(e, rec);
+    entry_sphere(e, rec);
 
     // Keep source indices only if positions/normals are indexed somewhere
     for (u32 r = 0; r < rec->run_count; r++) {
@@ -1126,6 +1148,214 @@ void gx_dlcache_frame_end(void) {
     }
 }
 
+// --- Cached lists in VRAM (S3D_DL_VRAM) ----------------------------------------
+// The GPU fetches vertex data ~40% faster from VRAM than from FCRAM (vertex
+// bench, MULTICORE_PLAN.md: 0.201 -> 0.122 us per vertex), and in stereo the
+// GPU is vertex-bound. Same idea as the Black and White 2 port's textures in
+// VRAM. Lists drawn in VRAM_HEAT_MIN frames get a VRAM copy of their block
+// (vertices and indices), made by the GX transfer engine at the next render
+// frame begin; the GPU reads it from the first frame after that frame is done
+// (the fence), so a draw never sees a copy in flight. The CPU (water
+// tessellation, batching, dumps) keeps the linear block. VRAM is kept free
+// for the render targets made on first use (gx_vram_pending_targets) plus
+// S3D_DL_VRAM_RESERVE_KB; cold copies make room for hot ones.
+// S3D_DL_VRAM is live: 0 drops every copy.
+#define VRAM_HEAT_MIN      8          // Frames drawn before a copy
+#define VRAM_QUEUE         64         // Waiting entries
+#define VRAM_COPIES_FRAME  4          // GX transfers per frame (shared queue budget, gx_copy_queue_take)
+#define VRAM_BYTES_FRAME   (256 * 1024)
+#define VRAM_MAX_ENTRY     (256 * 1024)  // One transfer line: GX_BUFFER_DIM's width is 16 bits of 16 bytes
+#define VRAM_MIN_ENTRY     256
+#define VRAM_COLD_FRAMES   90         // Unused this long: a copy may make room for a hotter one
+#define VRAM_LOG_EVERY     600
+
+static int s_vram_on = -1;
+static u32 s_vram_reserve;
+static DlEntry* s_vq[VRAM_QUEUE];
+static u32 s_vq_n;
+static u32 s_vram_bytes, s_vram_entries;
+static u32 s_vram_promoted, s_vram_evicted, s_vram_no_room, s_vram_no_alloc;
+static u32 s_vram_idx_frame, s_vram_idx_sum, s_vram_all_idx_sum;  // Indices drawn from VRAM / all cached
+static u32 s_vram_idx_total, s_vram_all_total, s_vram_no_room_total;  // Never reset (port/bench_3ds.c)
+static u32 s_vram_log_frames;
+static u32 s_vram_evict_frame;
+
+static void vram_drop(DlEntry* e) {
+    e->vram_queued = false;
+    if (!e->vram) return;
+    // The fence is the later of the last draw and the copy (it may still be queued)
+    gx_gpu_free_vram(e->vram, (s32)(e->vram_frame - e->last_used) > 0 ? e->vram_frame : e->last_used);
+    s_vram_bytes -= (e->mem_bytes + 15) & ~15u;
+    s_vram_entries--;
+    e->vram = NULL;
+    e->vram_ready = false;
+}
+
+static void vram_drop_all(void) {
+    for (int i = 0; i < DLCACHE_SLOTS; i++)
+        if (s_entries[i].vram || s_entries[i].vram_queued) vram_drop(&s_entries[i]);
+    s_vq_n = 0;
+}
+
+// Per draw of a cached entry: its GPU address offset (0 = draw from mem), and
+// the heat that queues it for a copy
+static ptrdiff_t vram_delta(DlEntry* e, u32 frame) {
+    if (s_vram_on <= 0) return 0;
+    if (e->vram) {
+        if (!e->vram_ready) {
+            if (!gx_gpu_frame_done(e->vram_frame)) return 0;
+            e->vram_ready = true;
+        }
+        return (u8*)e->vram - (u8*)e->mem;
+    }
+    if (e->vram_seen == frame) return 0;
+    e->vram_seen = frame;
+    if (e->vram_queued || e->dynamic || !e->mem || e->mem_bytes < VRAM_MIN_ENTRY || e->mem_bytes > VRAM_MAX_ENTRY)
+        return 0;
+    if (e->vram_heat < 0xFFFF) e->vram_heat++;
+    if (e->vram_heat >= VRAM_HEAT_MIN && s_vq_n < VRAM_QUEUE) {
+        e->vram_queued = true;
+        s_vq[s_vq_n++] = e;
+    }
+    return 0;
+}
+
+static bool vram_room(u32 size) {
+    u32 keep = s_vram_reserve + gx_vram_pending_targets();
+    u32 free = vramSpaceFree();
+    return free >= keep && free - keep >= size;
+}
+
+// Drop copies unused for VRAM_COLD_FRAMES (at most once a second)
+static bool vram_evict_cold(u32 frame) {
+    if (frame - s_vram_evict_frame < 60) return false;
+    s_vram_evict_frame = frame;
+    u32 before = s_vram_entries;
+    for (int i = 0; i < DLCACHE_SLOTS; i++) {
+        DlEntry* e = &s_entries[i];
+        if (e->vram && frame - e->last_used > VRAM_COLD_FRAMES) {
+            vram_drop(e);
+            e->vram_heat = 0;
+            s_vram_evicted++;
+        }
+    }
+    return s_vram_entries < before;
+}
+
+// Render frame begin (gx_render_frame_begin), inside the C3D frame and before
+// its first draw: queue this frame's copies
+void gx_dlcache_vram_stats(u32* lists, u32* kb, u32* idx_vram, u32* idx_all, u32* no_room) {
+    *lists = s_vram_entries;
+    *kb = s_vram_bytes >> 10;
+    *idx_vram = s_vram_idx_total;
+    *idx_all = s_vram_all_total;
+    *no_room = s_vram_no_room_total;
+}
+
+void gx_dlcache_vram_frame(void) {
+    static int on = -1;
+    CFG_LIVE(on, cfg_int("S3D_DL_VRAM", 1));
+    static int reserve_kb = -1;
+    CFG_LIVE(reserve_kb, cfg_int("S3D_DL_VRAM_RESERVE_KB", 384));
+    s_vram_reserve = (u32)(reserve_kb < 0 ? 0 : reserve_kb) * 1024;
+    if (on != s_vram_on) {
+        if (on <= 0 && s_vram_on > 0) vram_drop_all();
+        s_vram_on = on;
+        LOG_INFO("dlvram", "cached lists in VRAM %s (reserve %d KB)", on > 0 ? "on" : "off", reserve_kb);
+    }
+    u32 frame = gx_render_frame_number();
+    if (s_vram_on > 0) {
+        u32 copies = 0, bytes = 0, i = 0;
+        while (i < s_vq_n && copies < VRAM_COPIES_FRAME && bytes < VRAM_BYTES_FRAME) {
+            DlEntry* e = s_vq[i];
+            if (!e->vram_queued || !e->valid || !e->mem || e->vram || e->dynamic) {
+                e->vram_queued = false;
+                i++;
+                continue;
+            }
+            u32 size = (e->mem_bytes + 15) & ~15u;
+            if (!vram_room(size) && !(vram_evict_cold(frame) && vram_room(size))) {
+                // Full of hot lists: try again after it cools down
+                s_vram_no_room++;
+                s_vram_no_room_total++;
+                e->vram_queued = false;
+                e->vram_heat = 0;
+                i++;
+                continue;
+            }
+            if (!gx_copy_queue_take(1)) break;  // Next frame
+            void* dst = vramAlloc(size);
+            if (!dst) {
+                s_vram_no_alloc++;  // Fragmented
+                e->vram_queued = false;
+                e->vram_heat = 0;
+                i++;
+                continue;
+            }
+            // mem was flushed when it was stored and is never written again
+            GX_TextureCopy((u32*)e->mem, GX_BUFFER_DIM(size >> 4, 0), (u32*)dst, GX_BUFFER_DIM(size >> 4, 0), size,
+                           GX_TRANSFER_RAW_COPY(1));
+            e->vram = dst;
+            e->vram_frame = frame;
+            e->vram_ready = false;
+            e->vram_queued = false;
+            s_vram_bytes += size;
+            s_vram_entries++;
+            s_vram_promoted++;
+            copies++;
+            bytes += size;
+            i++;
+        }
+        memmove(s_vq, s_vq + i, (s_vq_n - i) * sizeof(s_vq[0]));
+        s_vq_n -= i;
+        PROF_COUNT("dl.vram_copies", copies);
+    }
+    PROF_COUNT("dl.vram_kb", s_vram_bytes >> 10);
+    PROF_COUNT("dl.vram_indices", s_vram_idx_frame);
+    s_vram_idx_sum += s_vram_idx_frame;
+    s_vram_idx_frame = 0;
+    if (++s_vram_log_frames >= VRAM_LOG_EVERY) {
+        if (s_vram_on > 0)
+            LOG_INFO("dlvram", "%lu lists %lu KB in VRAM, %lu%% of cached indices drawn from VRAM | copied %lu, "
+                     "evicted %lu, no room %lu, no block %lu | VRAM free %lu KB (targets owed %lu KB)",
+                     (unsigned long)s_vram_entries, (unsigned long)(s_vram_bytes >> 10),
+                     (unsigned long)(s_vram_all_idx_sum ? (u64)s_vram_idx_sum * 100 / s_vram_all_idx_sum : 0),
+                     (unsigned long)s_vram_promoted, (unsigned long)s_vram_evicted, (unsigned long)s_vram_no_room,
+                     (unsigned long)s_vram_no_alloc, (unsigned long)(vramSpaceFree() >> 10),
+                     (unsigned long)(gx_vram_pending_targets() >> 10));
+        s_vram_log_frames = 0;
+        s_vram_idx_sum = s_vram_all_idx_sum = 0;
+        s_vram_promoted = s_vram_evicted = s_vram_no_room = s_vram_no_alloc = 0;
+    }
+}
+
+// Nearest view distance (clip w) the entry can reach with this matrix
+static float near_w(const DlEntry* e, const float m[3][4]) {
+    float z = m[2][0] * e->bs[0] + m[2][1] * e->bs[1] + m[2][2] * e->bs[2] + m[2][3];
+    float s = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        float l = m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c];
+        if (l > s) s = l;
+    }
+    return -z - e->bs[3] * sqrtf(s);
+}
+
+static void entry_sphere(DlEntry* e, const DlRecorder* rec) {
+    float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f }, r2 = 0.0f;
+    for (u32 i = 0; i < rec->vcount; i++)
+        for (int c = 0; c < 3; c++) {
+            float v = rec->verts[i].pos[c];
+            if (v < lo[c]) lo[c] = v;
+            if (v > hi[c]) hi[c] = v;
+        }
+    for (int c = 0; c < 3; c++) {
+        e->bs[c] = (lo[c] + hi[c]) * 0.5f;
+        r2 += (hi[c] - lo[c]) * (hi[c] - lo[c]) * 0.25f;
+    }
+    e->bs[3] = sqrtf(r2);
+    e->bs_mtx = rec->vcount ? rec->verts[0].idx[0] : 0;
+}
+
 static bool play_entry(const DlEntry* e) {
     GxDynVertex* dyn = NULL;
     GxDyn16Vertex* dyn16 = NULL;
@@ -1167,30 +1397,40 @@ static bool play_entry(const DlEntry* e) {
     s_dlcp_play_gather += svcGetSystemTick() - t_g;
     u64 t_d = svcGetSystemTick();
 
+    const ptrdiff_t gd = vram_delta((DlEntry*)e, gx_render_frame_number());
+    if (gd) {
+        s_vram_idx_frame += e->st_idx;
+        s_vram_idx_total += e->st_idx;
+    }
+    s_vram_all_idx_sum += e->st_idx;
+    s_vram_all_total += e->st_idx;
+
     for (u32 i = 0; i < e->op_count; i++) {
         const DlOp* op = &e->ops[i];
         if (op->is_segment) {
             const DlSegment* seg = &e->segs[op->offset];
             if (!seg->icount) continue;
             GX_PROF_ZONE("gx.dl.segment");
+            if (e->bs_mtx <= 27) g_gx_draw_w = near_w(e, (const float(*)[4])g_gx.xf_mtx[e->bs_mtx]);
             if (dyn16) {
                 gx_render_draw_cached_dynamic16(&e->verts[seg->vstart], &dyn16[seg->vstart],
-                                                &e->indices[seg->istart], seg->icount, e->gather16_scale);
+                                                &e->indices[seg->istart], seg->icount, e->gather16_scale, gd);
             } else if (dyn) {
                 gx_render_draw_cached_dynamic(&e->verts[seg->vstart], &dyn[seg->vstart], &e->indices[seg->istart],
-                                              seg->icount);
+                                              seg->icount, gd);
             } else {
                 if (e->pverts)
                     gx_render_draw_cached_packed(e, &e->pverts[seg->vstart], &e->indices[seg->istart], seg->icount,
-                                                 e->pack_pos_scale, e->pack_tc_scale);
+                                                 e->pack_pos_scale, e->pack_tc_scale, gd);
                 else
-                    gx_render_draw_cached(e, &e->verts[seg->vstart], &e->indices[seg->istart], seg->icount);
+                    gx_render_draw_cached(e, &e->verts[seg->vstart], &e->indices[seg->istart], seg->icount, gd);
             }
         } else {
             GX_PROF_ZONE("gx.dl.listcmd");
             gx_vtx_exec_command(e->list, e->nbytes, op->offset);
         }
     }
+    g_gx_draw_w = 0.0f;
     s_dlcp_play_draws += svcGetSystemTick() - t_d;
     PROF_COUNT("dl.replay_ops", e->op_count);
     PROF_COUNT("dl.replay_segments", e->seg_count);
@@ -1354,11 +1594,17 @@ void gx_dlbatch_flush(void) {
             }
             g_gx.posmtx_rows |= touched;
             g_gx.dirty |= GX_DIRTY_POSMTX;
+            g_gx_draw_w = 1e9f;
+            for (u32 c = 0; c < m; c++) {
+                float w = near_w(e, (const float(*)[4])s_dlb.mats[(i + c) * s]);
+                if (w < g_gx_draw_w) g_gx_draw_w = w;
+            }
             if (e->pverts)
                 gx_render_draw_cached_packed(e, (const GxPackedVertex*)e->bt_mem, e->bt_idx, m * ic,
-                                             e->pack_pos_scale, e->pack_tc_scale);
+                                             e->pack_pos_scale, e->pack_tc_scale, 0);
             else
-                gx_render_draw_cached(e, (const GxOutVertex*)e->bt_mem, e->bt_idx, m * ic);
+                gx_render_draw_cached(e, (const GxOutVertex*)e->bt_mem, e->bt_idx, m * ic, 0);
+            g_gx_draw_w = 0.0f;
             draws++;
         }
         PROF_COUNT("dlb.batches", 1);

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "bench_3ds.h"
 #include "config.h"
 #include "diag_3ds.h"
 #include "gx_init.h"
@@ -79,9 +80,6 @@ static const char* const tex_res_names[] = { "Full", "Half", "Quarter", "Eighth"
 // S3D_RENDER_THREAD (gx/gx_rec.h): 1 records and replays on the game thread
 static const int rt_choices[] = { 2, 0, 1, INT32_MIN };
 static const char* const rt_names[] = { "Off", "Test (1 core)", "Core 2" };
-// S3D_VSH_LEAN bits: 1 affine texture coordinates, 2 skip unused slots
-static const int lean_choices[] = { 3, 0, 1, 2, INT32_MIN };
-static const char* const lean_names[] = { "Off", "Fast math", "Skip slots", "On" };
 static const char* const lod_names[] = { "0", NULL, "+0.5", NULL, "+1" };
 // S3D_DBG_MIP: sample every mipmapped texture at one level (debug)
 static const int mip_choices[] = { 0, 1, 2, 3, 4, 5, INT32_MIN };
@@ -201,7 +199,6 @@ static const Row settings_rows[] = {
     { "Depth: per-viewport remap", ROW_BOOL, "S3D_DEPTH_BIAS", 1, .advanced = true },
     { "Depth: effect bias", ROW_CHOICE, "S3D_DEPTH_EPS_X1000", 0, eps_choices, eps_names, .advanced = true },
     { "Depth: pool bias", ROW_CHOICE, "S3D_DEPTH_POOL_EPS_X1000", 2, eps_choices, eps_names, .advanced = true },
-    { "Lean shaders", ROW_CHOICE, "S3D_VSH_LEAN", 1, lean_choices, lean_names, .advanced = true },
     { "Debug: mip level", ROW_CHOICE, "S3D_DBG_MIP", 0, mip_choices, mip_names, .advanced = true },
     { "Logging", ROW_LOG },
     { "Log snapshot (mark)", ROW_ACTION, .action = do_mark },
@@ -416,10 +413,12 @@ void touchui_load_settings(void) {
             // Removed from the menu, so a value saved by an older build must not
             // come back: reduced resolution (freezes the top screen, then
             // crashes), the GPU overlap toggles (bug 19 followed turning
-            // overlap off) and grass layers (no visual impact on the 3DS, off
-            // by default now). env.txt can still set them
+            // overlap off), grass layers (no visual impact on the 3DS, off
+            // by default now) and lean shaders (always on: same picture, less
+            // GPU time). env.txt can still set them
             if (!strcmp(line, "S3D_LOWRES") || !strcmp(line, "S3D_GPU_PIPELINE") ||
-                !strcmp(line, "S3D_GPU_SPLIT_FULLFLUSH") || !strcmp(line, "S3D_GRASS_BUDGET"))
+                !strcmp(line, "S3D_GPU_SPLIT_FULLFLUSH") || !strcmp(line, "S3D_GRASS_BUDGET") ||
+                !strcmp(line, "S3D_VSH_LEAN"))
                 continue;
             if (!strcmp(line, "S3D_FUR_GAMEPLAY")) {    // Old "Fur always on", now Fur: Always
                 if (atoi(eq + 1)) setenv("S3D_FUR_MODE", "2", 0);
@@ -464,6 +463,7 @@ void touchui_frame(void) {
     }
     item_pad_frame();
     remote_frame();
+    bench_frame();
     if (s_test_savestate > 0) {
         s_test_frame++;
         if (s_test_frame == s_test_savestate) savestate_snap_request_save();

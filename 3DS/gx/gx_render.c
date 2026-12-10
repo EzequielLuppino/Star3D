@@ -128,7 +128,7 @@ static int s_light_count;  // Lights the vertex shader evaluates (0 when lightin
 // Leaner vertex shaders (MULTICORE_PLAN.md): per texture slot, the affine
 // fast path (bool tcaff) and whether the slot is sampled; unused slots 1 and
 // 2 are skipped (marker texsrc.y = 2). 0 = every slot on the general path
-static int s_vsh_lean = 1;         // S3D_VSH_LEAN: bit 0 affine path, bit 1 skip unused slots 1 and 2
+static int s_vsh_lean = 3;         // S3D_VSH_LEAN: bit 0 affine path, bit 1 skip unused slots 1 and 2
 static int s_tex_res;              // S3D_TEX_RES: mip level every texture binds at (0 = full)
 static bool s_tc_used[GX_PICA_TEX_UNITS];
 // Path of each slot: affine from the texcoord, the position or the normal,
@@ -260,7 +260,7 @@ void gx_render_init(void) {
     s_fog_zflip = cfg_bool("S3D_FOG_ZFLIP", false);
     s_fog_frag = cfg_bool("S3D_FOG_FRAG", true);
     s_frag_light = cfg_bool("S3D_FRAG_LIGHT", true);
-    s_vsh_lean = cfg_int("S3D_VSH_LEAN", 1);
+    s_vsh_lean = cfg_int("S3D_VSH_LEAN", 3);
     s_tex_res = cfg_int("S3D_TEX_RES", 0);
     s_dbg_idcolor = cfg_bool("S3D_DBG_IDCOLOR", false);
     s_dbg_hold = s_dbg_idcolor || cfg_bool("S3D_DBG_HOLD", false);
@@ -645,6 +645,8 @@ static void report_vertex_work(void) {
     memset(s_vidx_slot, 0, sizeof(s_vidx_slot));
 }
 
+float g_gx_draw_w;
+
 // C3D_DrawElements once per eye
 static void draw_eyes(u32 count, const void* indices) {
     apply_vsrc();
@@ -693,11 +695,21 @@ static void draw_eyes(u32 count, const void* indices) {
         C3D_DrawElements(GPU_TRIANGLES, count, C3D_UNSIGNED_SHORT, indices);
         return;
     }
-    for (int e = 0; e < 2; e++) {
+    // S3D_DBG_NOFILL (testing, live, stereo frames): scissor to 8x8 pixels, so the
+    // vertex and draw work stays and the pixel work goes (port/bench_3ds.h)
+    static int nofill = -1;
+    CFG_LIVE(nofill, cfg_int("S3D_DBG_NOFILL", 0));
+    // S3D_DBG_FAR2=<view distance> (testing, live): the second eye leaves out cached
+    // draws that lie wholly beyond it, to price drawing the distance only once
+    static int far2 = -1;
+    CFG_LIVE(far2, cfg_int("S3D_DBG_FAR2", 0));
+    bool one_eye = far2 > 0 && s_eye_stereo[0][0] != 0.0f && g_gx_draw_w > (float)far2;
+    for (int e = 0; e < (one_eye ? 1 : 2); e++) {
         int y = s_eye_y[e];
         C3D_SetViewport(0, y, 240, 400);
         if (!s_raw_draw) {
-            C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0], s_scissor[1] + y, s_scissor[2], s_scissor[3] + y);
+            if (nofill > 0) C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, y, 8, y + 8);
+            else C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0], s_scissor[1] + y, s_scissor[2], s_scissor[3] + y);
             C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[e]);
             C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[e][0], s_eye_stereo[e][1],
                           s_eye_stereo[e][2], s_eye_stereo[e][3]);
@@ -897,10 +909,14 @@ static void trace_draw_state(const void* indices) {
     else LOG_INFO("gputrace", "  %s", buf);
 }
 
+volatile u32 g_gx_bench_draws, g_gx_bench_indices;  // Scene fingerprint for port/bench_3ds.c
+
 static void draw_triangles(u32 count, const void* indices) {    if (s_discard) {
         PROF_COUNT("gx.discarded_draws", 1);
         return;
     }
+    g_gx_bench_draws++;
+    g_gx_bench_indices += count;
     if (s_dumping && (int)s_state_index - 1 >= s_dbg_skip_from && (int)s_state_index - 1 <= s_dbg_skip_to) return;
     GX_PROF_ZONE("gx.draw");
     if (s_census_on) census_draw(count);
@@ -1026,7 +1042,7 @@ void gx_render_frame_begin(void) {
             gen = cfg_gen();
             s_fog_on = cfg_bool("S3D_FOG", true);
             s_frag_light = cfg_bool("S3D_FRAG_LIGHT", true);
-            s_vsh_lean = cfg_int("S3D_VSH_LEAN", 1);
+            s_vsh_lean = cfg_int("S3D_VSH_LEAN", 3);
             s_tex_res = cfg_int("S3D_TEX_RES", 0);
             s_eye_autoconv = cfg_bool("S3D_STEREO_AUTOCONV", false);
             s_eye_reduced = cfg_bool("S3D_STEREO_REDUCED", true);
@@ -1128,6 +1144,7 @@ void gx_render_frame_begin(void) {
     gx_tex_frame_begin();
     rtb_mark(6);
     gx_copy_frame_begin();
+    gx_dlcache_vram_frame();
     s_drawn = false;
     rtb_mark(7);
     gx_dlcache_frame_stats();
@@ -1940,7 +1957,15 @@ void gx_render_drawc_report(int frames) {
         }                                                                       \
     } while (0)
 
-void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u16* indices, u32 index_count) {
+// gpu_delta: bytes from a cached list's linear block to its VRAM mirror
+// (gx_dlcache.c, S3D_DL_VRAM), 0 without one. Only the addresses handed to
+// the GPU move; the CPU (water tessellation, dumps) keeps reading the linear copy
+static inline const void* gpu_addr(const void* p, ptrdiff_t gpu_delta) {
+    return (const u8*)p + gpu_delta;
+}
+
+void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u16* indices, u32 index_count,
+                           ptrdiff_t gpu_delta) {
     DRAWC_BEGIN();
     gx_render_flush();  // Keep draw order with pending decoded geometry
     DRAWC_STEP(dc_t1);
@@ -1950,10 +1975,11 @@ void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u1
     DRAWC_STEP(dc_t2b);
     const void* v = verts;
     bool tess = water_tessellate(false, owner, &v, &indices, &index_count, 1.0f, 1.0f);
+    if (tess) gpu_delta = 0;  // The tessellation's own buffers
     DRAWC_STEP(dc_t2c);
-    set_vsrc(VS_STD, v, NULL);
+    set_vsrc(VS_STD, gpu_addr(v, gpu_delta), NULL);
     DRAWC_STEP(dc_t3);
-    draw_triangles(index_count, indices);
+    draw_triangles(index_count, gpu_addr(indices, gpu_delta));
     DRAWC_STEP(dc_t4);
     if (tess) water_tess_restore();
     s_drawn = true;
@@ -2005,7 +2031,7 @@ static void use_layout(int layout, float pos_scale, float tc_scale) {
 // Cached list stored in the packed layout (gx_dlcache.c pack_vertices):
 // fixed-point positions and texcoords, scaled back in the shader
 void gx_render_draw_cached_packed(const void* owner, const GxPackedVertex* verts, const u16* indices, u32 index_count,
-                                  float pos_scale, float tc_scale) {
+                                  float pos_scale, float tc_scale, ptrdiff_t gpu_delta) {
     DRAWC_BEGIN();
     gx_render_flush();
     DRAWC_STEP(dc_t1);
@@ -2015,10 +2041,11 @@ void gx_render_draw_cached_packed(const void* owner, const GxPackedVertex* verts
     DRAWC_STEP(dc_t2b);
     const void* v = verts;
     bool tess = water_tessellate(true, owner, &v, &indices, &index_count, pos_scale, tc_scale);
+    if (tess) gpu_delta = 0;  // The tessellation's own buffers
     DRAWC_STEP(dc_t2c);
-    set_vsrc(VS_PACKED, v, NULL);
+    set_vsrc(VS_PACKED, gpu_addr(v, gpu_delta), NULL);
     DRAWC_STEP(dc_t3);
-    draw_triangles(index_count, indices);
+    draw_triangles(index_count, gpu_addr(indices, gpu_delta));
     DRAWC_STEP(dc_t4);
     if (tess) water_tess_restore();
     s_drawn = true;
@@ -2060,7 +2087,7 @@ void gx_render_draw_cached_packed(const void* owner, const GxPackedVertex* verts
 }
 
 void gx_render_draw_cached_dynamic16(const GxOutVertex* verts, const GxDyn16Vertex* dyn, const u16* indices,
-                                     u32 index_count, float pos_scale) {
+                                     u32 index_count, float pos_scale, ptrdiff_t gpu_delta) {
     DRAWC_BEGIN();
     gx_render_flush();
     DRAWC_STEP(dc_t1);
@@ -2069,9 +2096,9 @@ void gx_render_draw_cached_dynamic16(const GxOutVertex* verts, const GxDyn16Vert
     use_layout(LAYOUT_DYN16, pos_scale, 1.0f);
     DRAWC_STEP(dc_t2b);
     DRAWC_STEP(dc_t2c);
-    set_vsrc(VS_DYN16, verts, dyn);  // Position and normal from dyn
+    set_vsrc(VS_DYN16, gpu_addr(verts, gpu_delta), dyn);  // Position and normal from dyn
     DRAWC_STEP(dc_t3);
-    draw_triangles(index_count, indices);
+    draw_triangles(index_count, gpu_addr(indices, gpu_delta));
     DRAWC_STEP(dc_t4);
     s_drawn = true;
     PROF_COUNT("gx.draw_calls", 1);
@@ -2084,7 +2111,7 @@ void gx_render_draw_cached_dynamic16(const GxOutVertex* verts, const GxDyn16Vert
 // Partially cached list: static attributes from the cache, position and
 // normal from this frame's dynamic buffer (two vertex buffers)
 void gx_render_draw_cached_dynamic(const GxOutVertex* verts, const GxDynVertex* dyn, const u16* indices,
-                                   u32 index_count) {
+                                   u32 index_count, ptrdiff_t gpu_delta) {
     DRAWC_BEGIN();
     gx_render_flush();
     DRAWC_STEP(dc_t1);
@@ -2093,9 +2120,9 @@ void gx_render_draw_cached_dynamic(const GxOutVertex* verts, const GxDynVertex* 
     use_layout(LAYOUT_STD, 1.0f, 1.0f);
     DRAWC_STEP(dc_t2b);
     DRAWC_STEP(dc_t2c);
-    set_vsrc(VS_DYN, verts, dyn);
+    set_vsrc(VS_DYN, gpu_addr(verts, gpu_delta), dyn);
     DRAWC_STEP(dc_t3);
-    draw_triangles(index_count, indices);
+    draw_triangles(index_count, gpu_addr(indices, gpu_delta));
     DRAWC_STEP(dc_t4);
     s_drawn = true;
     PROF_COUNT("gx.draw_calls", 1);

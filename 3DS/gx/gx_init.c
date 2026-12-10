@@ -298,6 +298,21 @@ static void setup_big_target(void) {
     big_target->frameBuf.height = 800;
     if (aa_enabled) LOG_INFO("gx", "antialiasing ready (480x800, downscaled)");
     if (wide_enabled) LOG_INFO("gx", "800x240 wide mode ready");
+    // Mono draws into the first 240x400 of the big target instead of its own
+    // buffers (S3D_TOP_SHARE): each frame draws one mode and clears first, so
+    // nothing needs both at once. Frees 768 KB of VRAM, which the cached
+    // display lists use (gx_dlcache.c, S3D_DL_VRAM)
+    if (cfg_bool("S3D_TOP_SHARE", true)) {
+        vramFree(top_color);
+        vramFree(top_depth);
+        top_target->ownsColor = false;
+        top_target->ownsDepth = false;
+        top_color = big_target->frameBuf.colorBuf;
+        top_depth = big_target->frameBuf.depthBuf;
+        top_target->frameBuf.colorBuf = top_color;
+        top_target->frameBuf.depthBuf = top_depth;
+        LOG_INFO("gx", "mono shares the big target's buffers (768 KB of VRAM freed)");
+    }
     if (!stereo) return;
 
     // The right eye output reads the lower half of the stereo target
@@ -604,6 +619,7 @@ static bool s_frame_pipelined;
 typedef struct {
     u32 frame;
     bool is_tex;
+    bool is_vram;  // mem is a vramAlloc block (gx_gpu_free_vram)
     union {
         void* mem;
         C3D_Tex tex;
@@ -622,6 +638,7 @@ bool gx_gpu_pipelined(void) {
 
 static void gpu_release(GpuDeferred* d) {
     if (d->is_tex) C3D_TexDelete(&d->tex);
+    else if (d->is_vram) vramFree(d->mem);
     else linearFree(d->mem);
 }
 
@@ -660,6 +677,16 @@ void gx_gpu_free_linear(void* p, u32 last_used) {
         return;
     }
     GpuDeferred d = { .frame = last_used, .is_tex = false, .mem = p };
+    gpu_defer(&d);
+}
+
+void gx_gpu_free_vram(void* p, u32 last_used) {
+    if (!p) return;
+    if (gx_gpu_frame_done(last_used)) {
+        vramFree(p);
+        return;
+    }
+    GpuDeferred d = { .frame = last_used, .is_tex = false, .is_vram = true, .mem = p };
     gpu_defer(&d);
 }
 
@@ -975,6 +1002,20 @@ int gx_offscreen_check(float w, float h, int res, bool stereo) {
     int i = offscreen_size_index(res);
     if (offscreen_targets[i]) return 1;
     return offscreen_failed[i] ? 0 : -1;
+}
+
+// VRAM the render targets made on first use may still need: offscreen
+// targets not created yet (RGBA8 + D24S8) and the reduced-resolution target.
+// gx_dlcache.c keeps this much free for them (S3D_DL_VRAM), since a target
+// that fails once stays off for the session
+u32 gx_vram_pending_targets(void) {
+    u32 bytes = 0;
+    for (int i = 0; i < OFFSCREEN_SIZES; i++) {
+        u32 n = 32u << i;
+        if (!offscreen_targets[i] && !offscreen_failed[i]) bytes += n * n * 8;
+    }
+    if (!lowres_target && !lowres_failed) bytes += LOWRES_W * LOWRES_H * 8;
+    return bytes;
 }
 
 bool gx_offscreen_begin(float x, float y, float w, float h, int res) {

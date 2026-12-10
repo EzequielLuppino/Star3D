@@ -4593,3 +4593,49 @@ frame though it is static per object/block. The cache patch: wrap the
 setup calls with port_mat_cached/store/apply, where store snapshots the
 GX state (the delta shadow's regions) and apply re-feeds it through the
 shadow so the render side sees the state without the game rebuilding it.
+
+## Hub in 3D: where the GPU time goes, and occlusion culling (2026-12-10)
+
+Tool: port/bench_3ds.c (`spot save/load`, `freeze`, `bench`), frozen scene,
+slider up, the user's settings (S3D_LOD=0 = 30% object ranges, which
+S3D_OBJ_DIST multiplies), saved spot "hub". Repeats agree within about 0.2 ms.
+Compare within one run only: loading the spot from the title screen gave a
+heavier scene (578 draws) than a save loaded from the menu (492).
+
+| part (492-draw scene, 46.1 ms GPU) | total | draws + vertices | pixels |
+|---|---|---|---|
+| solid map (S3D_DBG_SKIP_MAP=1) | 20.6 | 12.8 | 7.8 |
+| objects (S3D_OBJ_HIDE_DEF=-2) | 10.1 | 8.6 | 1.5 |
+| water (S3D_DBG_SKIP_MAP=4) | 5.9 | ~6 | ~0 |
+| whole frame (S3D_DBG_NOFILL=1) | 46.1 | 37.1 | 9.0 |
+
+- S3D_VSH_LEAN 1 -> 3: -1.9 ms. Now the default, and no longer in the menu.
+- Cached lists in VRAM (S3D_DL_VRAM): about -0.6 ms at 24% of the indices,
+  S3D_DL_VRAM_RESERVE_KB=0 (43%) about -0.2 to -0.5 more.
+- S3D_MAP_SORT 1 / 3 / 7: no gain.
+- **Occlusion culling: tried and removed.** Map piece boxes and object spheres
+  against the last finished depth buffer (farthest depth per 8x8 tile). Hidden
+  at this spot: 25 of 336 map pieces, 0 of 37 objects (margin 1 tile instead of
+  3: 41 and 1). GPU 47.2 -> 46.2 ms, but the frame got 3 ms longer (52.7 ->
+  55.7 ms; reading the depth alone is 2 ms of CPU).
+
+### Second eye for near things only: priced, not built (2026-12-10)
+
+`S3D_DBG_FAR2=<distance>` (testing) leaves cached draws that lie wholly beyond
+that view distance out of the second eye: the upper bound of drawing the
+distance once and copying it across, shifted. Frozen 581-draw scene (loaded from
+the title; GPU about 3 ms heavier than the 492-draw one), lean shaders on:
+
+| FAR2 | off | 1200 | 800 | 600 | 400 | 200 | 1 (all cached draws) |
+|---|---|---|---|---|---|---|---|
+| GPU ms | 47.6 | 43.5 | 41.3 | 40.3 | 37.5 | 34.5 | 31.5 |
+| frame ms | 52.5 | 48.2 | 46.3 | 45.7 | 44.3 | 43.6 | 43.0 |
+
+**The render thread is the second wall.** With FAR2=1 the GPU no longer holds
+the frame up (`gx.wait_gpu_prev` 0), yet `rt.replay` is 41 ms frozen and 43 ms
+with the game running (21.9 fps): about 70 us for each of the 581 draws. 30 fps
+needs both the GPU and the render thread under 33 ms.
+
+Building it also needs the distant draws finished before any near one (the game
+mixes them), a colour and depth copy with a shift, and an answer for blended
+draws and the screen edge.

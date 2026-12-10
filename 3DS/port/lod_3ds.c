@@ -26,7 +26,7 @@ static int s_census_state;  // 0 idle, 1 armed (counting down), 2 collecting, 3 
 static int s_census_delay;
 
 void lod_census_request(int delay) {
-    if (delay <= 0 || s_census_state != 0) return;
+    if (delay <= 0 || s_census_state == 1 || s_census_state == 2) return;
     s_census_state = 1;
     s_census_delay = delay;
 }
@@ -96,6 +96,14 @@ static float dist_lookup(const void* obj) {
     return -1.0f;
 }
 
+// S3D_DBG_SKIP_MAP (testing, live): bit N skips pass N of the map geometry (0
+// opaque, 1 transparent, 2 water), to measure what it costs
+int port_skip_map(int pass) {
+    static int mask = -1;
+    CFG_LIVE(mask, cfg_int("S3D_DBG_SKIP_MAP", 0));
+    return (mask >> pass) & 1;
+}
+
 float port_obj_range(const void* obj, const char* name, int def_id, int class_id, int dll_id, float range, float d) {
     if (is_plant(dll_id) && plants_mode(dll_id) == 0) {
         PROF_COUNT("plant.hidden", 1);
@@ -110,6 +118,10 @@ float port_obj_range(const void* obj, const char* name, int def_id, int class_id
         return 0.0f;
     }
     dist_store(obj, d);
+    // S3D_OBJ_HIDE_DEF=<def id> (testing, live): hide one kind of object, to
+    // measure what it costs ("bench 60 1 S3D_OBJ_HIDE_DEF -1 ID ID ...")
+    static int hide_def = -1;
+    CFG_LIVE(hide_def, cfg_int("S3D_OBJ_HIDE_DEF", -1));
     static int pct = -1, lod = -1;
     CFG_LIVE(pct, cfg_int("S3D_OBJ_DIST", 100));
     CFG_LIVE(lod, cfg_int("S3D_LOD", 0));
@@ -138,6 +150,7 @@ float port_obj_range(const void* obj, const char* name, int def_id, int class_id
         if (r < 140.0f) r = range < 140.0f ? range : 140.0f;
         range = r;
     }
+    if ((hide_def >= 0 && def_id == hide_def) || hide_def == -2) range = 0.0f;  // -2: every kind
     if (d > range) {
         PROF_COUNT("obj.dist_culled", 1);
     } else {
@@ -218,13 +231,13 @@ static void census_dump(void) {
         else kept[3]++;
     }
     qsort(rows, nr, sizeof(rows[0]), row_cmp);
-    LOG_INFO("objcensus", "objects at the distance test: %d (%d kinds), %d within range; kept at 75/50/30%%: %d / %d / %d, "
+    LOG_WARN("objcensus", "objects at the distance test: %d (%d kinds), %d within range; kept at 75/50/30%%: %d / %d / %d, "
              "kept at >= 20 px: %d", s_census_n, nr, reached, kept[0], kept[1], kept[2], kept[3]);
-    LOG_INFO("objcensus", "columns: def class name | count, in range | distance min/avg/max | range min/max | size min/avg (in "
+    LOG_WARN("objcensus", "columns: def class name | count, in range | distance min/avg/max | range min/max | size min/avg (in "
              "range) | in range but cut at 75/50/30%%, <20 px");
     for (int k = 0; k < nr; k++) {
         const CensusRow* r = &rows[k];
-        LOG_INFO("objcensus", "%4d %4d %-11s | %3d %3d | %5.0f %5.0f %5.0f | %5.0f %5.0f | %6.1f %6.1f | %3d %3d %3d %3d", r->def_id, r->class_id,
+        LOG_WARN("objcensus", "%4d %4d %-11s | %3d %3d | %5.0f %5.0f %5.0f | %5.0f %5.0f | %6.1f %6.1f | %3d %3d %3d %3d", r->def_id, r->class_id,
                  r->name, r->n, r->reached, r->dmin, r->dsum / r->n, r->dmax, r->rmin, r->rmax,
                  r->reached ? r->szmin : -1.0f, r->reached ? r->szsum / r->reached : -1.0f, r->cut[0], r->cut[1],
                  r->cut[2], r->cut[3]);
@@ -392,7 +405,7 @@ void lod_frame(void) {
         s_census_state = 2;
         s_census_n = 0;
     } else if (s_census_state == 2) {
-        s_census_state = 3;  // One census per run
+        s_census_state = 3;  // Done; a new request starts over
         census_dump();
     }
 }

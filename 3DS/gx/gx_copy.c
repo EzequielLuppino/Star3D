@@ -308,6 +308,14 @@ static u8 mip_levels_for(const GxCopyTex* e, u16 w, u16 h) {
 static int s_edge_on = -1;  // S3D_COPY_EDGE
 #define EDGE_RESERVE 2      // Queue entries left for later copies in the frame
 
+// Other users of the GX queue in a frame (gx_dlcache.c's VRAM copies) take
+// their entries from the same budget, leaving room for the EFB copies
+bool gx_copy_queue_take(int entries) {
+    if (s_queue_used + entries + EDGE_RESERVE > QUEUE_BUDGET / 2) return false;
+    s_queue_used += entries;
+    return true;
+}
+
 static int edge_transfers(u32 cols, u32 rows, u16 tw, u16 th) {
     return (rows < th) + (cols < tw);
 }
@@ -696,7 +704,9 @@ void gx_copy_frame_end(void) {
         }
     }
     bool split = gx_render_has_drawn();
-    if (s_queue_used + 1 + split > QUEUE_BUDGET) {
+    // Two entries of its own past the budget: EFB copies use all of it in the hub,
+    // and the depth copy was then never made (the queue holds 256, gx_c3d_queue.c)
+    if (s_queue_used + 1 + split > QUEUE_BUDGET + 2) {
         PROF_COUNT("gx.peekz_over_budget", 1);
         LightLock_Unlock(&s_peekz_lock);
         return;

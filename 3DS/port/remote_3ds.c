@@ -25,12 +25,17 @@
 //   bikefirst       put the player's ice mountain bike first in the race ranking (testing)
 //   frametrace      start a frame trace (needs S3D_FRAME_TRACE, frametrace_3ds.c)
 //   tod [SECONDS]   log the time of day, or set it (0-86400, 43200 = noon), e.g. "tod 0"
+//   census          log every kind of object near the draw distance test (lod_3ds.c)
+//   verbose 0|1     full log on / off for this run (Settings > Logging stays as it is)
+//   spot save NAME / spot load NAME / freeze 1|0 / bench FRAMES ROUNDS KEY V1 [V2 ...]
+//                   repeatable GPU measurements (bench_3ds.h)
 // Lines starting with # are ignored. Every command is logged.
 
 #include <dolphin/pad.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "bench_3ds.h"
 #include "config.h"
 #include "diag_3ds.h"
 #include "frametrace_3ds.h"
@@ -40,6 +45,7 @@
 #include "watchdog.h"
 
 void warpToMap(int idx, s8 transType);
+void lod_census_request(int delay);  // lod_3ds.c
 void touchui_remote_import(const char* args);
 void touchui_remote_tap(int x, int y);
 void touchui_remote_flick(int dx, int dy);
@@ -226,6 +232,16 @@ static void run(const char* cmd) {
             if (cmd[3] == ' ') *t = (float)atof(cmd + 4);
             LOG_WARN("remote", "tod: %.0f s (%02d:%02d)", *t, (int)(*t / 3600) % 24, (int)(*t / 60) % 60);
         }
+    } else if (!strncmp(cmd, "verbose ", 8)) {
+        log_set_verbose(atoi(cmd + 8) != 0);
+    } else if (!strcmp(cmd, "census")) {
+        lod_census_request(1);
+    } else if (!strncmp(cmd, "spot ", 5)) {
+        bench_spot_cmd(cmd + 5);
+    } else if (!strncmp(cmd, "freeze ", 7)) {
+        bench_freeze_cmd(atoi(cmd + 7));
+    } else if (!strncmp(cmd, "bench ", 6)) {
+        bench_cmd(cmd + 6);
     } else if (!strncmp(cmd, "wait ", 5)) {
         s_wait = atoi(cmd + 5);
     } else {
