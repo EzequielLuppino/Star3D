@@ -17,7 +17,7 @@
 //   GET  /captures/<dir>       file names in a capture folder
 //   GET  /captures/<dir>/<f>   one capture file (binary)
 //   PUT  /cmd.txt /env.txt /settings.txt   write the file (Content-Length)
-//   PUT  /app.3dsx             write sdmc:/3ds/star3d.3dsx (new build, visible
+//   PUT  /app.3dsx             write the build (sdmc:/3ds/star3d/star3d.3dsx if there, else sdmc:/3ds/star3d.3dsx; visible
 //                              to the Homebrew Launcher)
 //   PUT  /romfs.bin            write sdmc:/3ds/star3d/gamedata/romfs.bin
 //                              (game data)
@@ -48,6 +48,16 @@
 
 #define DATA_DIR "sdmc:/3ds/star3d"
 #define APP_PATH "sdmc:/3ds/star3d.3dsx"
+#define APP_PATH_FOLDER "sdmc:/3ds/star3d/star3d.3dsx"
+
+static bool file_exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// Where the build lives: replace a copy installed in the data folder rather
+// than add a second one at /3ds/ that hbmenu would list next to it
+static const char* app_path(void) { return file_exists(APP_PATH_FOLDER) ? APP_PATH_FOLDER : APP_PATH; }
 #define MAX_REQ 4096
 #define MAX_PUT_SMALL 16384
 #define CHUNK 65536
@@ -127,15 +137,22 @@ static char* find_header(char* s, const char* name) {
 
 // Recv/send with a 10 s deadline. The 3DS soc service has no SO_RCVTIMEO /
 // SO_SNDTIMEO and no fcntl O_NONBLOCK, so readiness comes from select().
+#define IO_TRIES 10  // 1 s selects
 static int recv_to(int fd, void* buf, size_t n) {
-    for (;;) {
+    for (int idle = 0;;) {
         if (s_quit) return -1;
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
         struct timeval tv = { 1, 0 };  // 1 s: re-check s_quit promptly
         int r = select(fd + 1, &rfds, NULL, NULL, &tv);
-        if (r <= 0) return -1;  // Timeout or error
+        if (r < 0) return -1;
+        if (r == 0) {
+            // One silent second is normal: curl waits that long for a "100
+            // Continue" before it sends a body over 1 MB (a new build)
+            if (++idle >= IO_TRIES) return -1;
+            continue;
+        }
         ssize_t got = recv(fd, buf, n, 0);
         if (got > 0) return (int)got;
         if (got == 0) return 0;
@@ -145,6 +162,7 @@ static int recv_to(int fd, void* buf, size_t n) {
 
 static int send_to(int fd, const void* buf, size_t n) {
     size_t off = 0;
+    int idle = 0;
     while (off < n) {
         if (s_quit) return -1;
         fd_set wfds;
@@ -152,7 +170,12 @@ static int send_to(int fd, const void* buf, size_t n) {
         FD_SET(fd, &wfds);
         struct timeval tv = { 1, 0 };  // 1 s: re-check s_quit promptly
         int r = select(fd + 1, NULL, &wfds, NULL, &tv);
-        if (r <= 0) return -1;
+        if (r < 0) return -1;
+        if (r == 0) {
+            if (++idle >= IO_TRIES) return -1;
+            continue;
+        }
+        idle = 0;
         // Keep each send small so a blocking socket can't stall on a full
         // buffer (select only guarantees *some* room)
         size_t step = n - off > 16384 ? 16384 : n - off;
@@ -434,7 +457,7 @@ static void handle(int c) {
         return;
     }
     if (!strcmp(name, "app.3dsx")) {
-        bool ok = save_body(c, APP_PATH, clen, pending_len > 0, body, pending_len);
+        bool ok = save_body(c, app_path(), clen, pending_len > 0, body, pending_len);
         LOG_WARN("netsrv", "PUT app.3dsx (%u bytes): %s", (unsigned)clen, ok ? "ok" : "failed");
         respond(c, ok ? "200 OK" : "500 Internal Error", ok ? "saved\n" : "write failed\n");
         return;
@@ -459,9 +482,18 @@ static void server_main(void* arg) {
     LOG_WARN("netsrv", "server thread starting (port %d)", s_port);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     trace("server: socket -> %d", fd);
-    if (fd < 0) {
-        LOG_ERROR("netsrv", "socket() failed: %d", errno);
-        return;
+    // Seen right after another network app (ftpd) closed: the soc service is not
+    // ready yet. Keep trying, the server is what a test session depends on
+    for (int attempt = 1; fd < 0; attempt++) {
+        trace("server: socket attempt %d failed: %d", attempt, errno);
+        if (attempt < 4 || attempt % 20 == 0) LOG_WARN("netsrv", "socket() failed: %d (attempt %d, retrying)", errno, attempt);
+        svcSleepThread(3LL * 1000 * 1000 * 1000);
+        if (s_quit) {
+            trace("server: quit during socket retries");
+            return;
+        }
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) LOG_WARN("netsrv", "socket() succeeded after %d retries", attempt);
     }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -566,10 +598,16 @@ void netsrv_relaunch_app(void) {
     // Let the soc service release the listening socket so the relaunched
     // app's bind() does not hit a lingering port
     netsrv_shutdown();
+    // A target that does not exist crashes Luma's loader (a failed upload)
+    const char* app = app_path();
+    if (!file_exists(app)) {
+        LOG_WARN("netsrv", "no build at %s: plain exit", app);
+        return;
+    }
     static Handle hbldr;
     Result rc = svcConnectToPort(&hbldr, "hb:ldr");
     if (R_SUCCEEDED(rc)) {
-        const char* path = APP_PATH;
+        const char* path = app;
         if (strncmp(path, "sdmc:/", 6) == 0) path += 5;
         u32 pathLen = strlen(path) + 1;
         u32* cmdbuf = getThreadCommandBuffer();

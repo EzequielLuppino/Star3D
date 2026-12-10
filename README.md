@@ -296,6 +296,10 @@ default 8080) starts a tiny server on core 3 (port/netsrv_3ds.c):
   socExit() so the listening socket is released and the fresh boot's bind()
   succeeds immediately (bind also retries indefinitely if a port lingers).
 
+**Leaving the game can crash the HOME Menu** (3DS/OPEN_BUGS.md bug 20), with
+`GET /restart` as well as with START+SELECT. `3DS/tools/push_3ds.sh` only
+uploads, unless given `--restart`.
+
 Console gotchas (both cost debugging time):
 
 - hbmenu shows a `/3ds/star3d/` **folder** as its own entry. Keep exactly one
