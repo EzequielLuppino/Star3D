@@ -1422,7 +1422,7 @@ A74D5292: -2 to -3 ms of GPU time in the hub, no visual change.
     used a bool `tc12` for "slots 1 and 2 unused"; it became a marker to
     free a bool and keep b15 empty.
   - The normal input (r9) is computed once, no longer per slot.
-- `S3D_VSH_LEAN` (default 3, re-read when settings change, so the remote
+- `S3D_VSH_LEAN` (default 3; it was 1 in the code until 2026-12-10; no menu row; re-read when settings change, so the remote
   `set` changes it live; no menu row). A bitmask: bit 0 = affine path, bit 1
   = skip unused slots 1 and 2. 0 = every slot computed on the general path.
   That isn't byte-identical to the old shaders: +1 `ifu` per slot and the
@@ -4462,6 +4462,7 @@ crash the user hit was the known bug-40 kernel fault (all four Luma dumps,
 old capture crashes included, fault at the same kernel pc 0xFFF1C848) at
 launch stage - the boot never wrote the log, i.e. the failed in-game
 /restart's residue, not the cache; /restart is now off the table.
+(2026-12-10: back in use after the exit fix, OPEN_BUGS.md bug 20.)
 
 ## Culling verified on hardware; default back to 1 (2026-11-01)
 
@@ -4600,7 +4601,8 @@ Tool: port/bench_3ds.c (`spot save/load`, `freeze`, `bench`), frozen scene,
 slider up, the user's settings (S3D_LOD=0 = 30% object ranges, which
 S3D_OBJ_DIST multiplies), saved spot "hub". Repeats agree within about 0.2 ms.
 Compare within one run only: loading the spot from the title screen gave a
-heavier scene (578 draws) than a save loaded from the menu (492).
+heavier scene (578 draws) than a save loaded from the menu (492), because it
+draws the whole star field (see "Stars" below).
 
 | part (492-draw scene, 46.1 ms GPU) | total | draws + vertices | pixels |
 |---|---|---|---|
@@ -4663,3 +4665,48 @@ draw difference noted above.
 `rt.replay` with FAR2=1: 41 -> 35.8 ms, still with the 92 star draws in it.
 Next by size in that profile: state setup per list (`prepare`) 7.4 ms, cached
 draw submission 8.3 ms, uniforms 3.0 ms.
+
+### Who runs where, and what the music mixer costs (2026-12-10)
+
+| core | owner | Star3D |
+|---|---|---|
+| 0 | application | game thread; log writer and audio stream reader, mostly asleep |
+| 1 | system (syscore) | nothing (`S3D_CORE1=0`: any share slows GSP / DSP / FS) |
+| 2 | New 3DS only | render thread (the CPU limit in the 3D hub), file worker |
+| 3 | New 3DS only, normally the system's | MusyX mixer (7-12 ms per 20 ms buffer), net server |
+
+The skinning helper (port/helper.c) only runs on core 1, so it is off and the
+game thread does that work. The game thread waits about 12 ms a frame for the
+render thread in the 3D hub: room to move work from core 2 to core 0.
+
+Music engine off (a temporary switch that queued silence, not kept), 581-draw
+scene, three rounds each, all agreeing within 0.2 ms:
+
+| | engine on | off |
+|---|---|---|
+| frozen: frame / GPU | 49.9 / 42.8 | 47.3 / 40.7 |
+| running: frame | 51.4 | 48.9 |
+
+The mixer is alone on core 3 with the net server, so this is most likely shared
+memory bandwidth. About 2.6 ms is the most a lighter mixer could ever give.
+
+### Open: VRAM between cached lists and screen copies (2026-12-10)
+
+Usually the lists get about 340 KB (24% of the cached indices). In the music
+run, where the slider went up only after boot, they got 1.5 MB (92%), but
+`gpu.ppf_us` was 5.3 ms instead of about 2.6. Suspected: gx_copy.c's copy
+textures prefer VRAM and fall back to linear memory, so whichever allocates
+first wins. Not measured cleanly (the star and glow fix changed the scene in
+between). Check that S3D_DL_VRAM never makes a frame longer: compare 1 and 0
+with the slider up from boot and raised later.
+
+### Next
+
+1. The VRAM question above.
+2. Move render-thread work to core 0: state setup per list, draw submission.
+3. Then reconsider drawing the distance once (FAR2): up to about 9-10 ms GPU.
+
+30 fps in the 3D hub is not reached: about 20 fps at this spot with the user's
+settings. The best mix of cuts tried (water detail 0, object distance 50% on top
+of Low, no plants; before lean shaders were on) ran at 26.8 fps. The user keeps
+their own object distance.

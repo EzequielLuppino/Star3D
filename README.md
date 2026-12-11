@@ -285,8 +285,9 @@ default 8080) starts a tiny server on core 3 (port/netsrv_3ds.c):
   `/cmd.txt`, `/captures`, `/captures/<dir>`, `/captures/<dir>/<file>`
 - `PUT /cmd.txt`, `/env.txt`, `/settings.txt` — write a file (a cmd.txt PUT
   is picked up immediately)
-- `PUT /app.3dsx` — a new code image, written to `sdmc:/3ds/star3d.3dsx`
-  where the Homebrew Launcher can also start it directly
+- `PUT /app.3dsx` — a new code image. It replaces
+  `sdmc:/3ds/star3d/star3d.3dsx` if there is one, else it is written to
+  `sdmc:/3ds/star3d.3dsx`; the Homebrew Launcher can also start it directly
 - `PUT /romfs.bin` — new game data, written to
   `sdmc:/3ds/star3d/gamedata/romfs.bin` (big upload, only when assets change)
 - `GET /restart` — relaunch the app with the `PUT /app.3dsx` build through
@@ -295,10 +296,34 @@ default 8080) starts a tiny server on core 3 (port/netsrv_3ds.c):
   comes back running the new code with the same env.txt. The exit path calls
   socExit() so the listening socket is released and the fresh boot's bind()
   succeeds immediately (bind also retries indefinitely if a port lingers).
+  Without a build at that path the game just exits.
 
-**Leaving the game can crash the HOME Menu** (3DS/OPEN_BUGS.md bug 20), with
-`GET /restart` as well as with START+SELECT. `3DS/tools/push_3ds.sh` only
-uploads, unless given `--restart`.
+`3DS/tools/push_3ds.sh <console-ip> out/star3d.3dsx --restart` does the whole
+cycle: it uploads, checks the game's log that the file arrived, restarts and
+waits until a different build id is running. Without `--restart` it only
+uploads. Do not push while a save state is being written (about 20 s). With
+plain `curl`, builds before 2026-12-10 need `-H 'Expect:'` for uploads over 1 MB.
+
+Leaving the game used to crash the HOME Menu now and then, with `/restart` as
+well as START+SELECT. Fixed on 2026-12-10 (3DS/OPEN_BUGS.md bug 20).
+
+#### Repeatable measurements
+
+Remote commands (`PUT /cmd.txt`, port/bench_3ds.c) that take the player and the
+camera out of a comparison:
+
+- `spot save NAME` / `spot load NAME` — map, player, camera and time of day, in
+  `sdmc:/3ds/star3d/spots/`; works across builds and from the title screen.
+  After a load the scene is frozen
+- `freeze 1` / `freeze 0` — stop / resume game time
+- `bench FRAMES ROUNDS KEY V1 [V2 ...]` — cycle a live setting and log frame and
+  GPU time per value (`bench` lines, also with Logging off); KEY `-` changes
+  nothing and shows the noise. Compare only lines with the same draw count
+- `census` — every kind of object near the draw distance test
+- `verbose 1` / `verbose 0` — full log for this run only
+
+A frozen scene runs less game code, so check the final frame rate with
+`freeze 0`. Example: `spot load hub`, then `bench 90 3 S3D_DL_VRAM 1 0`.
 
 Console gotchas (both cost debugging time):
 

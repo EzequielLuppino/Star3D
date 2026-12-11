@@ -183,7 +183,9 @@ from behind the wall's silhouette and draws over the background - it reads as
 slides, but only per-eye occlusion fixes it.)
 
 Fix: `S3D_STEREO_ZTEST` (default 1, Settings row "3D: occlude glows"): in
-stereo, z-off blended perspective draws test the depth buffer with LEQUAL and
+stereo, z-off ADDITIVE perspective draws test the depth buffer with GX LEQUAL
+(GPU_GEQUAL on the PICA, whose depth is mirrored; it was a raw GPU_LEQUAL until
+2026-12-10, which also hid the stars in 3D; `S3D_STEREO_ZTEST=2` = that) and
 no depth write, so geometry in front occludes them per eye.
 Mono is unchanged (GPU_ALWAYS, the GameCube look). Known risk: a glow quad
 that pokes into geometry now clips at the intersection line; if one shows up
