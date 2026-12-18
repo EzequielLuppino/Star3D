@@ -4,6 +4,75 @@ The current state, what is closed, and the order of the next experiments.
 Baselines live in MULTICORE_PLAN.md; the testing loop is in README.md
 ("Testing on a console over the network"). This file is the short list.
 
+## Session 2026-12-18 (night): what the queue produced
+
+Ran the queue autonomously against the console (build 278B335F, an
+instrumented build of b57ed46 + the bench/diag tooling below). Hub spot,
+frozen, user's settings, stereo, New 3DS XL.
+
+### 1. The VRAM question (S3D_DL_VRAM) — CLOSED, it is a small win, never a loss
+
+Instrumentation added first (commit b7c2f70): the bench now logs `gpu.ppf_us`
+and `gpu.psc_us` per round (gx_init.c keeps them next to p3d), and diag_3ds.c
+gains a `S3D_DL_VRAM_AB` entry. The open question was about ppf (display
+transfers and texture copies), which the p3d-only column never showed.
+
+A/B at the hub spot (90f x 3 and 120f x 4 rounds), `S3D_DL_VRAM 1 0`:
+
+| | DL_VRAM=1 | DL_VRAM=0 |
+|---|---|---|
+| frame | **45.3-45.7 ms** | 45.9-46.5 ms |
+| gpu (p3d) | **40.8-41.1** | 41.3-41.9 |
+| ppf | 2.6-2.9 | 2.6-2.9 |
+| lists in VRAM | 340-718 KB (26-47% idx) | 0 |
+
+**DL_VRAM=1 was faster in every single round (~-0.6 ms frame, -0.6 gpu) and
+ppf was identical** — the lists' VRAM residency does not cost transfer time.
+The 2026-12-10 worry (lists grab 92%, ppf doubles to 5.3) did not reproduce:
+the lists settle at 26-47% here and ppf stays ~2.7. `S3D_DL_VRAM_RESERVE_KB`
+0 vs 384 made no difference (both reach 718 KB / 47%) — the reserve is not the
+binding constraint at this spot. Verdict: **S3D_DL_VRAM=1 stays on; it never
+makes a frame longer and is a small consistent win.** The question is closed.
+
+### 2. Core-0 offload — premise is stale, do NOT do it as written
+
+Measured the render thread with the probe sampler (S3D_PROBE=2) at the hub.
+The old concentrated targets from the FAR2-era profile are gone:
+
+- `gx.prepare` (state setup per list) is now **~1.2 ms** (was ~7.4).
+- draw submission (`gx.draw.update` + `gx.draw.submit`) is now **~1.4 ms**
+  (was ~8.3) — the c3d fast paths and dedup already took it.
+- The render thread's time is **spread thin**: gx.dl.uncached 4.8 (star field),
+  c3d.uniforms 3.9, GXCopyTex 3.1, gx.draw 2.9, gx.dl.segment 2.7, dl.lookup
+  2.0, state delta 1.9, gather16 1.9, ... and it has **~6 ms of slack**
+  (gx_gpu_wait_previous 4.6 + rt:idle 1.5).
+
+The wall structure now: **GPU ~45 ms busy (p3d 41.7 + ppf 2.6 + psc 0.65) is
+the tightest item against a 46.8 ms frame**, with the render thread (~40 ms of
+real work) right behind and the game thread fence-bound (15 ms fence wait).
+Moving render-thread CPU work to core 0 would not cut the frame — there is no
+concentrated CPU block left to move, and the GPU is the limit. **The F-Zero X
+"overlap, not cheaper GPU work" precedent does not apply here: the overlap is
+already in (step 4), and the GPU is now the wall.** Skip step 2 as written.
+
+### 3. FAR2 — unchanged, still reverted (verdict filed above)
+
+### What the data points at instead (for the next session)
+
+The GPU is the wall and the biggest single render-thread item is the star
+field. Candidate levers, by what the numbers suggest:
+- **Star field**: 92 dynamic lists decoded every frame (`gx.dl.uncached`
+  ~4.8 ms render-thread) + 710 quads expanded. They write CP/XF matrices (the
+  field rotates with the camera) so they are genuinely dynamic, but the point
+  positions are static. `S3D_POINT_CULL` already drops 3890 of 4600 points.
+  Worth checking whether the stars are even visible at the daytime hub spot
+  (behind the sky backdrop) — if not, a visibility gate is a free cut.
+- **GPU vertex load**: the GPU is vertex-bound in stereo (the second eye
+  doubles it). This is the FAR2 family of ideas, but the built version's
+  composite tax ate the saving; a revisit needs a cheaper composite.
+- Do NOT re-chase per-draw CPU costs (dedup/memo/c3d-fast already thinned
+  them) or the render thread in isolation (it has slack).
+
 ## Where we are
 
 Hub spot (frozen, `spot load hub`, user's settings), New 3DS XL, stereo:
