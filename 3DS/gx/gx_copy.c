@@ -21,6 +21,7 @@
 // memory at the end of each frame, and peeks read last frame's copy.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "config.h"
 #include "gx_init.h"
@@ -187,6 +188,45 @@ void gx_copy_dump_dir(const char* dir) { gx_copy_dump_prefix(dir, false); }
 
 // The render capture's copy dumps: staged through capmem files
 void gx_copy_dump_capture(void) { gx_copy_dump_prefix("capmem:", true); }
+
+// Debug (S3D_DBG_WATER_MTX): dump the screen-spanning reflection copy (the one
+// the water samples) as a single BMP into the capture folder, in the same
+// transposed convention as color.bmp, so its orientation can be compared to the
+// live screen. One file only, to avoid the capmem slot limit that swallows the
+// multi-file gx_copy_dump_capture.
+void gx_copy_dump_screen(void) {
+    for (int i = 0; i < MAX_COPIES; i++) {
+        const GxCopyTex* c = &s_copies[i];
+        if (!c->dest || c->src_w < 640 || c->src_h < 480) continue;  // the screen copy
+        u32 tw = c->tex.width, th = c->tex.height;
+        // Dump as stored (texture orientation), transposed like color.bmp
+        u32 lw = th, lh = tw;
+        u8* rgb = malloc((size_t)lw * lh * 3);
+        if (!rgb) return;
+        const u32* texels = (const u32*)c->tex.data;
+        for (u32 Y = 0; Y < lh; Y++) {
+            for (u32 X = 0; X < lw; X++) {
+                // color.bmp maps (X, Y) -> (tx, ty) = (Y, X) transposed; mirror here
+                u32 tx = Y, ty = X;
+                if (tx >= tw) tx = tw - 1;
+                if (ty >= th) ty = th - 1;
+                u32 m = 0;
+                for (int b = 0; b < 3; b++) m |= ((tx >> b) & 1) << (2 * b) | ((ty >> b) & 1) << (2 * b + 1);
+                u32 px = texels[((ty >> 3) * (tw >> 3) + (tx >> 3)) * 64 + m];
+                u8* o = rgb + (Y * lw + X) * 3;
+                o[0] = px >> 24;
+                o[1] = px >> 16;
+                o[2] = px >> 8;
+            }
+        }
+        gx_capture_write_bmp("reflect_copy.bmp", rgb, lw, lh);
+        free(rgb);
+        LOG_INFO("wmtx", "dumped reflect_copy.bmp: dest %p src %ux%u tex %ux%u", c->dest, (unsigned)c->src_w,
+                 (unsigned)c->src_h, (unsigned)tw, (unsigned)th);
+        return;
+    }
+    LOG_WARN("wmtx", "no screen-spanning copy to dump");
+}
 
 void gx_copy_frame_begin(void) {
     s_frame++;

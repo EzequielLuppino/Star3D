@@ -463,6 +463,9 @@ static void write_bmp(const char* name, const u8* rgb, u32 w, u32 h) {
     if (!cap_write_take(name, out, size, false, true)) free(out);
 }
 
+// Public wrapper so gx_copy.c can dump the reflection copy into the capture
+void gx_capture_write_bmp(const char* name, const u8* rgb, u32 w, u32 h) { write_bmp(name, rgb, w, h); }
+
 static void write_color(const char* name, const C3D_FrameBuf* fb, bool with_alpha) {
     u32 lw = fb->height, lh = fb->width;
     u8* rgb = malloc(lw * lh * 3);
@@ -587,6 +590,9 @@ void gx_capture_frame(const C3D_FrameBuf* fb, int top_mode, bool lowres) {
         // The EFB copy PPMs (~2 MB in ~15 files on a slow SD) are opt-in now:
         // S3D_CAP_COPIES=1. The copydump trigger still dumps them any time.
         if (cfg_bool("S3D_CAP_COPIES", false)) gx_copy_dump_capture();
+        // S3D_DBG_WATER_MTX=1 also dumps the screen-spanning reflection copy as
+        // a single BMP (reflect_copy.bmp), to compare its orientation to the screen
+        if (cfg_bool("S3D_DBG_WATER_MTX", false)) gx_copy_dump_screen();
         write_info(fb, top_mode, lowres, dmin, dmax);
         s_states = fopen("capmem:/states.txt", "w");
         if (s_states) log_set_tee(s_states);
