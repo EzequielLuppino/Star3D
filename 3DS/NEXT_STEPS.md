@@ -82,6 +82,35 @@ switch **defaults on** (no visual change anywhere); it is a priced lever that
 can be cut per scene (or gated by time of day later, reusing the game's own
 `setStarsHidden` / sun-position alpha). Not a blanket default-off.
 
+### 5. Time-of-day star gate — built, default, verified (c23e618, c366286)
+
+`S3D_STARS` gained a night-only mode, now the default (mode 2). It reads the
+game's own clock — `gSkyState->timeOfDay` (offset 0x20C) — and draws stars only
+in the game's own night window, the exact one `getSunPos`
+(`foxhollow/game/src/dlls/engine/5/5.c`) uses: `timeOfDay >= 75600 (21:00) ||
+< 18000 (05:00)`. Modes: `0` off, `1` on every frame, `2` night-only (default).
+`S3D_STARS_AB` cycles 1 / 2 / 0.
+
+Verified on hardware (build 466F2C69, hub spot, New 3DS XL):
+
+| S3D_STARS | frame | gpu (p3d) | draws |
+|---|---|---|---|
+| 1 (on) | 47.20 ms | 42.57 | ~552 |
+| 2 (night-only, daytime) | **45.27 ms** | **41.17** | ~460 |
+| 0 (off) | 45.26 ms | 41.13 | ~460 |
+
+Mode 2 matches mode 0 in the daytime (stars skipped, the full ~1.9 ms win) and
+draws at night (verified: at 23:08 the draw count rises to ~550 and
+`dl.dynamic` to 92/frame; drift past 05:00 drops it back to ~460). So the gate
+keeps the night sky and still banks the daytime win.
+
+**Testing gotcha:** the bench freeze loop calls `cam_write` every frame, which
+rewrites `gSkyState->timeOfDay` from the saved spot — so a remote `tod <sec>`
+while frozen is clobbered the next frame and the scene stays pinned to the
+spot's time. To test a different time of day, `freeze 0` first (then re-freeze
+or reload the spot afterwards). The `where` log's `time` field reads the same
+offset, so it shows the pin too.
+
 ### What the data points at instead (for the next session)
 
 The GPU is the wall and the biggest single render-thread item is the star
