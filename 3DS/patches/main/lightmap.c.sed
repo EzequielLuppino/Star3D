@@ -49,3 +49,12 @@ s|^                    if (t == 2 \|\| t == 1) {$|                    if (port_s
                             gLightmapDrawQueueCount++;\
                         }\
                     } else if (t == 2 \|\| t == 1) {|
+# Stars (S3D_STARS, gx_init.c port_stars_enabled): the 92 star display lists
+# are static but drawSkyStars randomises each list's TEV colour and point size
+# every frame, so the dlcache never matches and re-decodes + point-expands them
+# every frame (~4.8 ms of render-thread in the hub). S3D_STARS=0 skips the draw
+# (the sky backdrop and clouds still render); it prices what the stars cost.
+1i\
+_Bool port_stars_enabled(void);
+s|^            drawSkyStars();$|            if (port_stars_enabled()) drawSkyStars();|
+s|^        drawSkyStars();$|        if (port_stars_enabled()) drawSkyStars();|

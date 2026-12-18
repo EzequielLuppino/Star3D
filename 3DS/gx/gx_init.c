@@ -2049,3 +2049,15 @@ int port_rcp_reuse(int slot, const void* model, int group) {
     PROF_COUNT("rcp.tex_drawn", 1);
     return 0;
 }
+
+// Stars (S3D_STARS, patches/main/lightmap.c.sed gates drawSkyStars): the 92
+// star display lists are static, but drawSkyStars randomises each list's TEV
+// colour and point size every frame, so the dlcache never matches and
+// re-decodes + point-expands them every frame (~4.8 ms of render-thread in the
+// hub). S3D_STARS=0 skips the draw (the sky backdrop and clouds still render);
+// it prices what the stars cost. Default 1 = on.
+bool port_stars_enabled(void) {
+    static int on = -1;
+    CFG_LIVE(on, cfg_bool("S3D_STARS", true) ? 1 : 0);
+    return on != 0;
+}

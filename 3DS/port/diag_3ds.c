@@ -456,6 +456,11 @@ static const struct {
     // does the lists' VRAM residency ever make a frame longer, and does it
     // cost transfer time (gpu.ppf_us)? Read the bench's ppf column too.
     { "S3D_DL_VRAM_AB", "S3D_DL_VRAM", "dlvramab", "dl vram", 2, { 1, 0 } },
+    // Stars (gx_init.c port_stars_enabled, lightmap.c.sed gates drawSkyStars):
+    // on / off. The 92 static star lists are re-decoded + point-expanded every
+    // frame (~4.8 ms of render-thread in the hub) because drawSkyStars
+    // randomises their TEV colour and point size each frame. Off prices them.
+    { "S3D_STARS_AB", "S3D_STARS", "starsab", "stars", 2, { 1, 0 } },
 };
 void lod_frame(void);  // lod_3ds.c
 void lod_census_request(int delay);
