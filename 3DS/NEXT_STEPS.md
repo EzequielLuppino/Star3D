@@ -111,6 +111,38 @@ spot's time. To test a different time of day, `freeze 0` first (then re-freeze
 or reload the spot afterwards). The `where` log's `time` field reads the same
 offset, so it shows the pin too.
 
+### 6. Water tessellation — the biggest GPU lever found (S3D_WATER_TESS A/B)
+
+The GPU is the wall (`p3d` ~41-46 ms) and the plan already established it is
+**vertex-bound** (low resolution did not help, per-draw state is cheap). The
+`gx.vidx_*` counters at the hub show where the vertex load is: `vidx_lit`
+~148k indices/frame and `vidx_water` ~147k — **water tessellation is ~half of
+it**. Water tessellation (`gx/gx_render.c water_tess_level`, `S3D_WATER_TESS`,
+default 16) is the ripple stand-in's vertex grid: the PICA lacks the game's
+indirect texturing, so the water warp offsets are moved per vertex, and each
+water triangle is cut into an N x N barycentric grid (tris = n*n). It is a pure
+vertex multiplier, so cutting it cuts `p3d` directly.
+
+Added a `S3D_WATER_TESS_AB` entry (16 / 8 / 4 / 2 / 1) and ran it at the hub
+(90f x 2, frozen, build 6B526C41):
+
+| S3D_WATER_TESS | frame | gpu (p3d) | idx/f |
+|---|---|---|---|
+| 16 (default) | 45.53 ms | 41.38 | 115669 |
+| 8 | 44.24 ms | 40.02 | 114954 |
+| 4 | 41.27 ms | 37.02 | 93653 |
+| 2 | 39.75 ms | 35.48 | 81972 |
+| 1 | **39.21 ms** | **34.93** | 79046 |
+
+**16 -> 2 saves ~5.8 ms frame / ~5.9 ms GPU (21.7 -> 25.1 fps)** — bigger than
+the whole star lever, and it scales smoothly with no draws added or removed
+(draws stay ~463; only indices drop). `ppf`/`psc` are flat, so it is purely
+vertex work. The trade is visual: the level is the ripple grid's resolution, so
+low levels coarsen the water's indirect-texture stand-in (tess=1 is a flat
+plane, no per-vertex warp). The right default is a visual call — needs a look
+at the water at 16 vs 8 vs 4 on hardware — not a blind perf cut. The lever and
+its price are now on the record; the decision is the user's.
+
 ### What the data points at instead (for the next session)
 
 The GPU is the wall and the biggest single render-thread item is the star
