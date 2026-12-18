@@ -2057,14 +2057,15 @@ int port_rcp_reuse(int slot, const void* model, int group) {
 // hub). S3D_STARS prices and cuts that:
 //   0 = off (the sky backdrop and clouds still render),
 //   1 = on every frame (the game's behaviour; default),
-//   2 = night only: draw only in the game's own night window, the same one
-//       getSunPos (dlls/engine/5/5.c) uses -- timeOfDay >= 21:00 or < 05:00 --
-//       read from gSkyState->timeOfDay (offset 0x20C). Daytime scenes skip the
-//       stars (they are behind the sky backdrop anyway), night scenes keep them.
+//   2 = night only (default): draw only in the game's own night window, the
+//       same one getSunPos (dlls/engine/5/5.c) uses -- timeOfDay >= 21:00 or
+//       < 05:00 -- read from gSkyState->timeOfDay (offset 0x20C). Daytime
+//       scenes skip the stars (they are behind the sky backdrop anyway), night
+//       scenes keep them.
 bool port_stars_enabled(void) {
     static int mode = -1;
     extern void* gSkyState;  // SkyState (include/main/sky_state.h), timeOfDay at 0x20C
-    CFG_LIVE(mode, cfg_int("S3D_STARS", 1));
+    CFG_LIVE(mode, cfg_int("S3D_STARS", 2));
     if (mode <= 0) return false;
     if (mode == 1) return true;
     if (!gSkyState) return true;  // No sky yet: keep the game's behaviour
