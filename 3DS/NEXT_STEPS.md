@@ -57,6 +57,31 @@ already in (step 4), and the GPU is now the wall.** Skip step 2 as written.
 
 ### 3. FAR2 — unchanged, still reverted (verdict filed above)
 
+### 4. Star field — priced, switch added (commit bb5b242)
+
+The render thread's biggest single item at the hub was `gx.dl.uncached`
+(~4.8 ms): the 92 star display lists. They are **static** geometry (built
+once in `initSkyStars`, `foxhollow/game/src/main/skystars.c`), but
+`drawSkyStars` randomises each list's TEV colour and point size every frame
+(`randomGetRange` per list), so the dlcache's state hash never matches and the
+lists are re-decoded + point-expanded every frame (`dl.dynamic` 92/frame).
+
+Added `S3D_STARS` (default on) gating `drawSkyStars` in
+`patches/main/lightmap.c.sed` (`port_stars_enabled`, gx_init.c), plus a
+`S3D_STARS_AB` entry. Hub A/B (90f x 3, frozen):
+
+| | stars on | stars off | Δ |
+|---|---|---|---|
+| frame | 46.09 ms | 44.55 ms | **−1.5 ms** |
+| gpu (p3d) | 41.60 | 40.30 | −1.3 ms |
+| draws | 557 | 466 | −91 |
+
+Stars are a **night sky** — at the daytime hub they are essentially invisible,
+so off is a clean ~1.5 ms there, but at night they are visible. Decision: the
+switch **defaults on** (no visual change anywhere); it is a priced lever that
+can be cut per scene (or gated by time of day later, reusing the game's own
+`setStarsHidden` / sun-position alpha). Not a blanket default-off.
+
 ### What the data points at instead (for the next session)
 
 The GPU is the wall and the biggest single render-thread item is the star
