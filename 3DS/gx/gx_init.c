@@ -2054,10 +2054,20 @@ int port_rcp_reuse(int slot, const void* model, int group) {
 // star display lists are static, but drawSkyStars randomises each list's TEV
 // colour and point size every frame, so the dlcache never matches and
 // re-decodes + point-expands them every frame (~4.8 ms of render-thread in the
-// hub). S3D_STARS=0 skips the draw (the sky backdrop and clouds still render);
-// it prices what the stars cost. Default 1 = on.
+// hub). S3D_STARS prices and cuts that:
+//   0 = off (the sky backdrop and clouds still render),
+//   1 = on every frame (the game's behaviour; default),
+//   2 = night only: draw only in the game's own night window, the same one
+//       getSunPos (dlls/engine/5/5.c) uses -- timeOfDay >= 21:00 or < 05:00 --
+//       read from gSkyState->timeOfDay (offset 0x20C). Daytime scenes skip the
+//       stars (they are behind the sky backdrop anyway), night scenes keep them.
 bool port_stars_enabled(void) {
-    static int on = -1;
-    CFG_LIVE(on, cfg_bool("S3D_STARS", true) ? 1 : 0);
-    return on != 0;
+    static int mode = -1;
+    extern void* gSkyState;  // SkyState (include/main/sky_state.h), timeOfDay at 0x20C
+    CFG_LIVE(mode, cfg_int("S3D_STARS", 1));
+    if (mode <= 0) return false;
+    if (mode == 1) return true;
+    if (!gSkyState) return true;  // No sky yet: keep the game's behaviour
+    float tod = *(float*)((char*)gSkyState + 0x20C);
+    return tod >= 75600.0f || tod < 18000.0f;  // 21:00..05:00
 }

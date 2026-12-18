@@ -457,10 +457,11 @@ static const struct {
     // cost transfer time (gpu.ppf_us)? Read the bench's ppf column too.
     { "S3D_DL_VRAM_AB", "S3D_DL_VRAM", "dlvramab", "dl vram", 2, { 1, 0 } },
     // Stars (gx_init.c port_stars_enabled, lightmap.c.sed gates drawSkyStars):
-    // on / off. The 92 static star lists are re-decoded + point-expanded every
-    // frame (~4.8 ms of render-thread in the hub) because drawSkyStars
-    // randomises their TEV colour and point size each frame. Off prices them.
-    { "S3D_STARS_AB", "S3D_STARS", "starsab", "stars", 2, { 1, 0 } },
+    // on / night-only / off. The 92 static star lists are re-decoded +
+    // point-expanded every frame (~4.8 ms of render-thread in the hub) because
+    // drawSkyStars randomises their TEV colour and point size each frame. Night
+    // only draws them in the game's own night window (getSunPos: 21:00..05:00).
+    { "S3D_STARS_AB", "S3D_STARS", "starsab", "stars", 3, { 1, 2, 0 } },
 };
 void lod_frame(void);  // lod_3ds.c
 void lod_census_request(int delay);
