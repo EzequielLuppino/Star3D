@@ -3030,6 +3030,28 @@ static bool upload_unit_texmtx(int s, int coord, float amp, bool pv) {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 1, v[0], v[1], v[2], v[3]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 2, rows[2][0], rows[2][1], rows[2][2], rows[2][3]);
 
+    // Debug (S3D_DBG_WATER_MTX): dump the water split's two texgen matrices and
+    // the copy's au/av, to see what screen region the reflection/refraction
+    // sample and whether Y is flipped once or twice. Trigger on the water's two
+    // position texgens (the reflection tc3 / refraction tc0), independent of
+    // s_ws_on (pass 1 uploads before the split is flagged).
+    static int dbg_wmtx = -1;
+    CFG_LIVE(dbg_wmtx, cfg_int("S3D_DBG_WATER_MTX", 0));
+    if (dbg_wmtx && tg && tg->func == GX_TG_MTX3x4 && tg->src == GX_TG_POS) {
+        static u32 last = 0xFFFFFFFF;
+        u32 f = prof_frame_count();
+        if (f != last) {
+            last = f;
+            LOG_INFO("wmtx",
+                     "frame %lu slot %d coord %d mtx %d | rows[0] %.4f %.4f %.4f %.4f rows[1] %.4f %.4f %.4f %.4f "
+                     "rows[2] %.4f %.4f %.4f %.4f | au %.5f %.5f %.5f av %.5f %.5f %.5f | u %.5f %.5f %.5f v %.5f %.5f "
+                     "%.5f",
+                     (unsigned long)f, s, coord, tg->mtx, rows[0][0], rows[0][1], rows[0][2], rows[0][3], rows[1][0],
+                     rows[1][1], rows[1][2], rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], au[0], au[1],
+                     au[2], av[0], av[1], av[2], u[0], u[1], u[2], v[0], v[1], v[2]);
+        }
+    }
+
     // Texgen input: (s, t, 1, 1) from the vertex, or position / normal
     u8 src = tg ? tg->src : GX_TG_TEX0;
     bool from_tc = src != GX_TG_POS && src != GX_TG_NRM;
