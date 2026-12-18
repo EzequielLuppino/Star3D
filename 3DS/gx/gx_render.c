@@ -3049,6 +3049,13 @@ static bool upload_unit_texmtx(int s, int coord, float amp, bool pv) {
                      (unsigned long)f, s, coord, tg->mtx, rows[0][0], rows[0][1], rows[0][2], rows[0][3], rows[1][0],
                      rows[1][1], rows[1][2], rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], au[0], au[1],
                      au[2], av[0], av[1], av[2], u[0], u[1], u[2], v[0], v[1], v[2]);
+            // The view matrix (position matrix 0) the water vertices transform by,
+            // to compute real water-vertex projections offline
+            for (int mr = 0; mr < 3; mr++) {
+                const float* vr = g_gx.xf_mtx[mr];
+                LOG_INFO("wview", "frame %lu viewmtx[%d] %.5f %.5f %.5f %.5f", (unsigned long)f, mr, vr[0], vr[1],
+                         vr[2], vr[3]);
+            }
         }
     }
 
