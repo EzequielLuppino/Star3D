@@ -400,7 +400,7 @@ extern u32 g_scene_render_ticks, g_scene_own_ticks;  // frame_zones.c
 void probe_sample_mark(const char* label);  // probe_3ds.c: sampler windows follow the phases
 static const struct {
     const char *env, *var, *tag, *label;
-    int n, vals[4];
+    int n, vals[5];
 } k_ab_tests[] = {
     { "S3D_VSH_LEAN_AB", "S3D_VSH_LEAN", "vshab", "lean", 2, { 3, 0 } },
     // 5 / 7: no filter (the default) / record-time filter (bit 2) (gx_rec.c)
@@ -462,6 +462,11 @@ static const struct {
     // drawSkyStars randomises their TEV colour and point size each frame. Night
     // only draws them in the game's own night window (getSunPos: 21:00..05:00).
     { "S3D_STARS_AB", "S3D_STARS", "starsab", "stars", 3, { 1, 2, 0 } },
+    // Water tessellation level (gx/gx_render.c water_tess_level, S3D_WATER_TESS):
+    // the ripple grid per water draw (tris = n*n). The GPU is vertex-bound and
+    // vidx_water (~147k indices/frame at the hub) is ~half the vertex load, so a
+    // lower level is a pure vertex cut. 16 default / 8 / 4 / 2 / 1 (no tess).
+    { "S3D_WATER_TESS_AB", "S3D_WATER_TESS", "wtessab", "water tess", 5, { 16, 8, 4, 2, 1 } },
 };
 void lod_frame(void);  // lod_3ds.c
 void lod_census_request(int delay);
