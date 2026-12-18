@@ -92,16 +92,15 @@ correct).
   the black-water fix (COPY bindings are correct in the capture).
 
 **Isolation plan (needs the game up; it was down at 8080 when last checked):**
-1. Confirm mono vs stereo: does the smear appear with 3D off? (The Luma shots
-   were stereo. If mono is clean, it is the stereo parallax offset in
-   water.v.pica shifting the screen-projected reflection per eye.)
+1. ~~Confirm mono vs stereo~~ DONE: the user confirms the smear shows in MONO
+   too. So it is NOT the stereo parallax offset in water.v.pica (suspect ruled
+   out). It is in the base reflection path: the projective divide, the
+   screen->copy au/av mapping, or the flip-matrix orientation.
 2. A/B on hardware at the pond: S3D_WATER_PROJ=0 (per-vertex divide) vs 1
    (projective); S3D_COPY_EDGE=0 vs 1; S3D_DBG_REFL_PV=1 vs 0. Whichever flips
    the smear names the culprit.
-3. If it is the stereo offset: the water shader's `mad r13.x, r3, stereo.x,
-   r13.x` parallax is applied to the clip position BEFORE the texgen divide, so
-   it shifts the reflection sample per eye — likely the bug in stereo.
-4. Capture with S3D_CAP_COPIES=1 to see what the water actually samples (the
-   copy contents) vs the on-screen scene.
+3. Capture with S3D_CAP_COPIES=1 to see what the water actually samples (the
+   copy contents) vs the on-screen scene. Also pull the water state's texgen
+   matrices (mtx33 = FlipY) and check their orientation against the GameCube.
 
 ## Session 2026-12-18 (night): what the queue produced
