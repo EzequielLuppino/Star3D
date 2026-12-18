@@ -1124,6 +1124,9 @@ void gx_copy_source_size(int* w, int* h) {
 // time. Unlike gpu.draw_us, this does not include waiting for the CPU
 
 volatile u32 g_gx_gpu_p3d_last;  // Last frame's gpu.p3d_us (diag_3ds.c lean A/B), 0 = none
+// Last frame's transfer and fill times (port/bench_3ds.c): the VRAM question
+// is about ppf (display transfers and texture copies), not p3d
+u32 g_gx_gpu_ppf_last, g_gx_gpu_psc_last;
 
 static void gpu_perflog(void) {
     static int on = -1;
@@ -1153,7 +1156,9 @@ static void gpu_perflog(void) {
             PROF_COUNT("gpu.p3d_us", p3d);
             g_gx_gpu_p3d_last = p3d;
             PROF_COUNT("gpu.ppf_us", ppf);
+            g_gx_gpu_ppf_last = ppf;
             PROF_COUNT("gpu.psc_us", psc);
+            g_gx_gpu_psc_last = psc;
         }
     }
     prev = cur;

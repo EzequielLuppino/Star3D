@@ -33,6 +33,10 @@ void n_attractmode_releaseMovieBuffers(void);
 
 // Renderer side
 extern volatile u32 g_gx_gpu_p3d_last;
+// The GSP perf log's transfer and fill counters (gx_init.c gpu_perflog): the
+// VRAM question (MULTICORE_PLAN.md "Open: VRAM between cached lists and screen
+// copies") is about gpu.ppf_us, which the p3d-only column above does not show
+extern u32 g_gx_gpu_ppf_last, g_gx_gpu_psc_last;
 extern volatile u32 g_gx_bench_draws, g_gx_bench_indices;
 extern u32 g_scene_render_ticks, g_scene_own_ticks;
 void gx_dlcache_vram_stats(u32* lists, u32* kb, u32* idx_vram, u32* idx_all, u32* no_room);
@@ -56,9 +60,9 @@ static struct {
     int restore;
     bool no_key;
     u64 tick;
-    double frame_ms, gpu_ms, scene_ms, own_ms;
+    double frame_ms, gpu_ms, ppf_ms, psc_ms, scene_ms, own_ms;
     u32 draws0, indices0, vram0, all0;
-    double sum_frame[BENCH_VALUES], sum_gpu[BENCH_VALUES];
+    double sum_frame[BENCH_VALUES], sum_gpu[BENCH_VALUES], sum_ppf[BENCH_VALUES];
     int phases[BENCH_VALUES];
 } s_b;
 
@@ -206,7 +210,7 @@ static void phase_begin(void) {
     s_b.skip = BENCH_SETTLE;
     s_b.count = 0;
     s_b.tick = 0;
-    s_b.frame_ms = s_b.gpu_ms = s_b.scene_ms = s_b.own_ms = 0;
+    s_b.frame_ms = s_b.gpu_ms = s_b.ppf_ms = s_b.psc_ms = s_b.scene_ms = s_b.own_ms = 0;
 }
 
 static void phase_end(void) {
@@ -214,15 +218,17 @@ static void phase_end(void) {
     u32 lists, kb, vram, all, no_room;
     gx_dlcache_vram_stats(&lists, &kb, &vram, &all, &no_room);
     u32 d_all = all - s_b.all0;
-    LOG_WARN("bench", "%s=%d round %d: frame %.2f ms (%.1f fps), gpu %.2f, scene %.2f (own %.2f) | %lu draws %lu idx/f | "
-             "vram %lu lists %lu KB %lu%% idx, no room %lu | slider %.2f",
+    LOG_WARN("bench", "%s=%d round %d: frame %.2f ms (%.1f fps), gpu %.2f, ppf %.2f, psc %.2f, scene %.2f (own %.2f) | "
+             "%lu draws %lu idx/f | vram %lu lists %lu KB %lu%% idx, no room %lu | slider %.2f",
              s_b.key, s_b.no_key ? 0 : s_b.vals[s_b.value], s_b.round + 1, s_b.frame_ms / n, 1000.0 * n / s_b.frame_ms,
-             s_b.gpu_ms / n, s_b.scene_ms / n, s_b.own_ms / n, (unsigned long)((g_gx_bench_draws - s_b.draws0) / s_b.count),
+             s_b.gpu_ms / n, s_b.ppf_ms / n, s_b.psc_ms / n, s_b.scene_ms / n, s_b.own_ms / n,
+             (unsigned long)((g_gx_bench_draws - s_b.draws0) / s_b.count),
              (unsigned long)((g_gx_bench_indices - s_b.indices0) / s_b.count), (unsigned long)lists, (unsigned long)kb,
              (unsigned long)(d_all ? (u64)(vram - s_b.vram0) * 100 / d_all : 0), (unsigned long)no_room,
              gx_frame_slider());
     s_b.sum_frame[s_b.value] += s_b.frame_ms / n;
     s_b.sum_gpu[s_b.value] += s_b.gpu_ms / n;
+    s_b.sum_ppf[s_b.value] += s_b.ppf_ms / n;
     s_b.phases[s_b.value]++;
 }
 
@@ -254,6 +260,8 @@ static void bench_step(void) {
     s_b.frame_ms += (double)(now - s_b.tick) / (SYSCLOCK_ARM11 / 1000.0);
     s_b.tick = now;
     s_b.gpu_ms += g_gx_gpu_p3d_last / 1000.0;
+    s_b.ppf_ms += g_gx_gpu_ppf_last / 1000.0;
+    s_b.psc_ms += g_gx_gpu_psc_last / 1000.0;
     s_b.scene_ms += g_scene_render_ticks / (SYSCLOCK_ARM11 / 1000.0);
     s_b.own_ms += g_scene_own_ticks / (SYSCLOCK_ARM11 / 1000.0);
     if (++s_b.count < s_b.frames) return;
@@ -267,9 +275,9 @@ static void bench_step(void) {
         return;
     }
     for (int i = 0; i < s_b.n; i++) {
-        LOG_WARN("bench", "SUMMARY %s=%d: frame %.2f ms, gpu %.2f ms over %d rounds", s_b.key,
+        LOG_WARN("bench", "SUMMARY %s=%d: frame %.2f ms, gpu %.2f ms, ppf %.2f ms over %d rounds", s_b.key,
                  s_b.no_key ? 0 : s_b.vals[i], s_b.sum_frame[i] / s_b.phases[i], s_b.sum_gpu[i] / s_b.phases[i],
-                 s_b.phases[i]);
+                 s_b.sum_ppf[i] / s_b.phases[i], s_b.phases[i]);
     }
     if (!s_b.no_key) cfg_set(s_b.key, s_b.restore);
     s_b.active = false;

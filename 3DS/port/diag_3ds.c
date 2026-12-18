@@ -451,6 +451,11 @@ static const struct {
     { "S3D_JOINT_TEXMTX_AB", "S3D_JOINT_TEXMTX", "jtexab", "joint texmtx", 2, { 1, 0 } },
     // State deltas (gx/gx_rec_delta.c): setters recorded as deltas / one command each
     { "S3D_RT_DELTA_AB", "S3D_RT_DELTA", "deltaab", "delta", 2, { 1, 0 } },
+    // Cached lists in VRAM (gx/gx_dlcache.c): on / off. The VRAM question
+    // (MULTICORE_PLAN.md "Open: VRAM between cached lists and screen copies"):
+    // does the lists' VRAM residency ever make a frame longer, and does it
+    // cost transfer time (gpu.ppf_us)? Read the bench's ppf column too.
+    { "S3D_DL_VRAM_AB", "S3D_DL_VRAM", "dlvramab", "dl vram", 2, { 1, 0 } },
 };
 void lod_frame(void);  // lod_3ds.c
 void lod_census_request(int delay);
