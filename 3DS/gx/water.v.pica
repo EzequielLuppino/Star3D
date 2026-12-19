@@ -121,6 +121,16 @@
 	; here)
 	mul r2.xy, texsrc[0].ww, r10.xy
 	mad r3.xy, r3.zz, r2.xy, r3.xy
+	; Reflection bounds (bug 28): the reflection's copy sample is s/q with q > 0
+	; for every rasterized vertex, and its lower edge stays >= the mirror line's
+	; offset (> 0), so only the UPPER edge can leave [0,1]: s > q, i.e. s/q > 1 -
+	; the near water mirrored above the top of the screen copy, where there is
+	; nothing to reflect. Fade the reflection out there (alpha -> 0) instead of
+	; sampling the wrapped copy into rainbow noise; s/q <= 1 keeps it.
+	cmp r3.zzzz, lt, lt, r3.xxxx
+	ifc cmp.x
+		mov outclr.w, zeros
+	.end
 	mov outtc0.zw, zeros
 	mov outtc0.xy, r3.xy
 	mov outq, r3.zzzz
