@@ -1825,6 +1825,46 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
         }
 #undef WT_V
     }
+    // Debug (S3D_DBG_WATER_MTX): dump the first few water vertices' object-space
+    // positions, their position-matrix index, and the position-matrix rows they
+    // transform by, so the reflection/refraction sample can be computed offline
+    // with the real geometry (the water pos is object-space, not world).
+    static int dbg_wvert = -1;
+    CFG_LIVE(dbg_wvert, cfg_int("S3D_DBG_WATER_MTX", 0));
+    if (dbg_wvert && nv > 0) {
+        static u32 wv_last = 0xFFFFFFFF;
+        u32 wf = prof_frame_count();
+        if (wf != wv_last) {
+            wv_last = wf;
+            u32 ndump = nv < 6 ? nv : 6;
+            for (u32 k = 0; k < ndump; k++) {
+                float p[3];
+                u8 midx;
+                if (packed) {
+                    const GxPackedVertex* o = (const GxPackedVertex*)ov + k;
+                    p[0] = o->pos[0] * pos_scale;
+                    p[1] = o->pos[1] * pos_scale;
+                    p[2] = o->pos[2] * pos_scale;
+                    midx = o->idx[0];
+                } else {
+                    const GxOutVertex* o = (const GxOutVertex*)ov + k;
+                    p[0] = o->pos[0];
+                    p[1] = o->pos[1];
+                    p[2] = o->pos[2];
+                    midx = o->idx[0];
+                }
+                int row = midx;  // position matrix row (multiple of 3)
+                LOG_INFO("wvert",
+                         "frame %lu v%lu obj %.2f %.2f %.2f mtx %d | P0 %.5f %.5f %.5f %.5f P1 %.5f %.5f %.5f %.5f "
+                         "P2 %.5f %.5f %.5f %.5f",
+                         (unsigned long)wf, (unsigned long)k, p[0], p[1], p[2], row, g_gx.xf_mtx[row][0],
+                         g_gx.xf_mtx[row][1], g_gx.xf_mtx[row][2], g_gx.xf_mtx[row][3], g_gx.xf_mtx[row + 1][0],
+                         g_gx.xf_mtx[row + 1][1], g_gx.xf_mtx[row + 1][2], g_gx.xf_mtx[row + 1][3],
+                         g_gx.xf_mtx[row + 2][0], g_gx.xf_mtx[row + 2][1], g_gx.xf_mtx[row + 2][2],
+                         g_gx.xf_mtx[row + 2][3]);
+            }
+        }
+    }
     s_wt_tris += ni / 3;
     u64 ph5 = svcGetSystemTick();
     // Phase split of an active tessellation call (reported in the drawc
