@@ -4,6 +4,24 @@ The current state, what is closed, and the order of the next experiments.
 Baselines live in MULTICORE_PLAN.md; the testing loop is in README.md
 ("Testing on a console over the network"). This file is the short list.
 
+## HANDING THE CONSOLE TO THE USER (control handoff)
+
+When the user asks to control the game themselves, the spot-load / bench script
+must be released first or it keeps pinning the camera and the player:
+
+- `spot load <name>` (bench_3ds.c `spot_load` / `bench_frame`) sets
+  `s_spot_ready` + `s_freeze = true`, and while frozen `bench_frame` writes
+  `timeStop = 1` and `cam_write(&s_cam)` EVERY frame — the camera and the
+  player position are held, so the user's stick/camera input does nothing.
+- To hand control back: send `freeze 0` (cmd.txt). That clears `s_freeze`
+  (bench_3ds.c `bench_freeze_cmd`), which stops the `timeStop = 1` /
+  `cam_write` loop; the scene goes live and the user can drive.
+- Verify the handoff landed: the log should show `freeze off`, and the
+  `where player ...` / `fur player ...` lines should start moving again
+  (a frozen scene stops updating the player position).
+- Do NOT re-send `spot load` or any `cam_write`/position command while the
+  user is driving — it re-grabs the camera.
+
 ## PAUSED: water-tess eyeball (resume here)
 
 Was mid-way through the water-tessellation visual comparison (section 6 below).
