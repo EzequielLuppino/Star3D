@@ -1836,8 +1836,18 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
         u32 wf = prof_frame_count();
         if (wf != wv_last) {
             wv_last = wf;
-            u32 ndump = nv < 6 ? nv : 6;
-            for (u32 k = 0; k < ndump; k++) {
+            // Dump representative vertices across the grid: the first few, the
+            // middle, and the last few (the first row alone can be edge cases).
+            u32 picks[12];
+            u32 np = 0;
+            u32 third = nv / 3;
+            for (u32 k = 0; k < 4 && k < nv; k++) picks[np++] = k;
+            if (third > 2) {
+                for (u32 k = third - 2; k < third + 2 && k < nv; k++) picks[np++] = k;
+            }
+            for (u32 k = nv < 4 ? nv : nv - 4; k < nv; k++) picks[np++] = k;
+            for (u32 pi = 0; pi < np; pi++) {
+                u32 k = picks[pi];
                 float p[3];
                 u8 midx;
                 if (packed) {
@@ -1854,14 +1864,85 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
                     midx = o->idx[0];
                 }
                 int row = midx;  // position matrix row (multiple of 3)
+                // View-space position (the shader's posmtx[idx] * (pos,1)), column-vector
+                float pv[4] = { p[0], p[1], p[2], 1.0f };
+                float vs[3];
+                for (int r = 0; r < 3; r++)
+                    vs[r] = g_gx.xf_mtx[row + r][0] * pv[0] + g_gx.xf_mtx[row + r][1] * pv[1] +
+                            g_gx.xf_mtx[row + r][2] * pv[2] + g_gx.xf_mtx[row + r][3] * pv[3];
+                // The reflection texgen's sample point for this vertex, using the
+                // live texgen rows + the unit's au/av (the same composition the
+                // shader does). Find the water's reflection coord (a MTX3x4 POS
+                // texgen with a negative rows[1][1], the FlipY signature).
+                float cu = 0.0f, cv = 0.0f;
+                bool have = false;
+                int used_coord = -1;
+                for (int c = 0; c < g_gx.num_texgens; c++) {
+                    const GxTexGen* tg = &g_gx.texgen[c];
+                    if (tg->func != GX_TG_MTX3x4 || tg->src != GX_TG_POS) continue;
+                    if (tg->mtx >= GX_IDENTITY || tg->mtx + 3 > GX_XF_MTX_ROWS) continue;
+                    const float* r0 = g_gx.xf_mtx[tg->mtx];
+                    const float* r1 = g_gx.xf_mtx[tg->mtx + 1];
+                    const float* r2 = g_gx.xf_mtx[tg->mtx + 2];
+                    if (r1[1] >= 0.0f) continue;  // not the FlipY reflection
+                    // unit 0's au/av (the copy's mapping); the reflection is on unit 0
+                    const float* au = s_unit_au[0];
+                    const float* av = s_unit_av[0];
+                    // u-vector with the mirror fix: au[1]*(r2 - r1)
+                    float uu[4], vv[4];
+                    for (int i = 0; i < 4; i++) {
+                        uu[i] = au[0] * r0[i] + au[1] * (r2[i] - r1[i]) + au[2] * r2[i];
+                        vv[i] = av[0] * r0[i] + av[1] * r1[i] + av[2] * r2[i];
+                    }
+                    float q = r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3];
+                    if (q == 0.0f) continue;
+                    cu = (uu[0] * vs[0] + uu[1] * vs[1] + uu[2] * vs[2] + uu[3]) / q;
+                    cv = (vv[0] * vs[0] + vv[1] * vs[1] + vv[2] * vs[2] + vv[3]) / q;
+                    have = true;
+                    used_coord = c;
+                    break;
+                }
+                // Also compute the UNFIXED reflection sample (au[1]*r1 + au[2]*r2) and
+                // the refraction (the Scaled +0.4 coord, rows[1][1] > 0) for comparison.
+                float cu_unfix = 0.0f, cu_candC = 0.0f;
+                float cu_refr = 0.0f, cv_refr = 0.0f;
+                bool have_refr = false;
+                for (int c = 0; c < g_gx.num_texgens; c++) {
+                    const GxTexGen* tg = &g_gx.texgen[c];
+                    if (tg->func != GX_TG_MTX3x4 || tg->src != GX_TG_POS) continue;
+                    if (tg->mtx >= GX_IDENTITY || tg->mtx + 3 > GX_XF_MTX_ROWS) continue;
+                    const float* r0 = g_gx.xf_mtx[tg->mtx];
+                    const float* r1 = g_gx.xf_mtx[tg->mtx + 1];
+                    const float* r2 = g_gx.xf_mtx[tg->mtx + 2];
+                    const float* au = s_unit_au[0];
+                    const float* av = s_unit_av[0];
+                    float q = r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3];
+                    if (q == 0.0f) continue;
+                    if (r1[1] < 0.0f) {
+                        // the reflection: unfixed + candidate C
+                        cu_unfix = (au[1] * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
+                                    au[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                                   q;
+                        cu_candC = ((-au[1]) * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
+                                    au[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                                   q;
+                    } else if (!have_refr) {
+                        // a positive-Y position texgen = the refraction (Scaled +0.4)
+                        cu_refr = (au[1] * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
+                                   au[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                                  q;
+                        cv_refr = (av[0] * (r0[0] * vs[0] + r0[1] * vs[1] + r0[2] * vs[2] + r0[3]) +
+                                   av[1] * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
+                                   av[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                                  q;
+                        have_refr = true;
+                    }
+                }
                 LOG_INFO("wvert",
-                         "frame %lu v%lu obj %.2f %.2f %.2f mtx %d | P0 %.5f %.5f %.5f %.5f P1 %.5f %.5f %.5f %.5f "
-                         "P2 %.5f %.5f %.5f %.5f",
-                         (unsigned long)wf, (unsigned long)k, p[0], p[1], p[2], row, g_gx.xf_mtx[row][0],
-                         g_gx.xf_mtx[row][1], g_gx.xf_mtx[row][2], g_gx.xf_mtx[row][3], g_gx.xf_mtx[row + 1][0],
-                         g_gx.xf_mtx[row + 1][1], g_gx.xf_mtx[row + 1][2], g_gx.xf_mtx[row + 1][3],
-                         g_gx.xf_mtx[row + 2][0], g_gx.xf_mtx[row + 2][1], g_gx.xf_mtx[row + 2][2],
-                         g_gx.xf_mtx[row + 2][3]);
+                         "frame %lu v%lu obj %.2f %.2f %.2f | vs %.1f %.1f %.1f | cu %.4f cv %.4f | unfixed %.4f "
+                         "candC %.4f | refr %.4f %.4f",
+                         (unsigned long)wf, (unsigned long)k, p[0], p[1], p[2], vs[0], vs[1], vs[2], cu, cv, cu_unfix,
+                         cu_candC, cu_refr, cv_refr);
             }
         }
     }
