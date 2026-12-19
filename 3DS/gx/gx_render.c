@@ -219,6 +219,14 @@ static bool s_ws_proj;                 // The current water split samples projec
 // The reflection coord's vertical sample is mirrored (bug 28): set when the
 // water split is active and unit 0's texgen is the FlipY reflection
 static bool s_ws_mirror;
+// S3D_WATER_MIRROR_Y: the mirror line (screen row) the water reflection mirrors
+// about. The reflection texgen's t/q equals the vertex's own screen row / 240,
+// and the fold maps it to a screen row; the u-vector's q-term offset shifts that
+// mirror line. offset = (240 - 2*line)/256. 120 = the screen centre (the
+// GameCube's fake mirror); a smaller line (the pond's far edge / the water-plane
+// horizon, ~60-95 for the hub) lifts the reflection so the scene above the pond
+// (trees, sky) lands on the water instead of the near bank. 0 = auto (horizon).
+static float s_ws_mirror_line = -1.0f;
 static C3D_Tex s_proj_view[2];         // Per eye: unit 0's texture in projection mode
 static C3D_Tex* s_proj_src[2];         // The texture each view shows
 
@@ -3212,10 +3220,15 @@ static bool upload_unit_texmtx(int s, int coord, float amp, bool pv, bool mirror
     const float* au = s_unit_au[s];
     const float* av = s_unit_av[s];
     float u[4], v[4];
+    // The reflection mirror line shift: the u-vector's q-term (rows[2]) offset.
+    // mirror_v folds rows[1] -> rows[2] - rows[1] (the centre mirror); the line
+    // offset adds offset * rows[2] to move the mirror about S3D_WATER_MIRROR_Y.
+    float line_off = 0.0f;
+    if (mirror_v && s_ws_mirror_line >= 0.0f) line_off = (240.0f - 2.0f * s_ws_mirror_line) / 256.0f;
     for (int c = 0; c < 4; c++) {
         u[c] = au[0] * rows[0][c] + au[1] * rows[1][c] + au[2] * rows[2][c];
         v[c] = av[0] * rows[0][c] + av[1] * rows[1][c] + av[2] * rows[2][c];
-        if (mirror_v) u[c] += au[1] * (rows[2][c] - 2.0f * rows[1][c]);  // rows[1] -> rows[2] - rows[1]
+        if (mirror_v) u[c] += au[1] * (rows[2][c] - 2.0f * rows[1][c]) + line_off * rows[2][c];
     }
     // The q row uploaded to the shader is rows[2] regardless (the divide is
     // unchanged); only the u-vector's rows[1] term differs under mirror_v.
@@ -3751,6 +3764,26 @@ static bool water_proj_ok(void) {
 static void water_split_prepare(void) {
     water_split_setup();
     set_ws_proj(s_ws_on && water_proj_ok());
+    // The reflection mirror line (S3D_WATER_MIRROR_Y), the screen row the water
+    // reflection mirrors about. The screen centre (120) is the GameCube's fake
+    // mirror and leaves the pond reflecting its near bank (Fox's own smear); the
+    // water-plane horizon (~60 for the hub camera) lifts the reflection onto the
+    // trees but pushes the near water's sample off the top of the copy, which
+    // wraps to rainbow garbage. 90 is the tuned compromise: the reflection lifts
+    // toward the scene above the pond while the nearest visible water still
+    // samples in bounds. 0 = auto (horizon).
+    static int mirror_y_cfg = -1;
+    CFG_LIVE(mirror_y_cfg, cfg_int("S3D_WATER_MIRROR_Y", 90));
+    if (mirror_y_cfg > 0) {
+        s_ws_mirror_line = (float)mirror_y_cfg;
+    } else if (s_ws_on) {
+        const float* v2 = g_gx.xf_mtx[2];  // view matrix row 2 (position matrix 0)
+        float pitch = asinf(v2[1]);
+        float half_fov = 0.52359877559f;  // fovY 60 degrees in radians
+        s_ws_mirror_line = 120.0f * (1.0f - tanf(pitch) / tanf(half_fov));
+    } else {
+        s_ws_mirror_line = 120.0f;
+    }
     // Bug 28: the reflection coord's vertical sample is mirrored (the u-vector's
     // rows[1] term becomes rows[2] - rows[1]), so the pond samples 240 - y_own
     // instead of its own row. upload_texmtx (which ran before this) composes
