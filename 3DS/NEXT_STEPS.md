@@ -103,4 +103,43 @@ correct).
    copy contents) vs the on-screen scene. Also pull the water state's texgen
    matrices (mtx33 = FlipY) and check their orientation against the GameCube.
 
+**DIAGNOSIS CONVERGED (2026-12-19, three independent methods agree):**
+- Debug builds add S3D_DBG_WATER_MTX dumps: `wmtx` (texgen rows + au/av + the
+  composed u/v vectors), `wview` (position matrix rows 0-2), `wvert` (the first
+  water vertices' object positions + their position-matrix rows). The water pos
+  is OBJECT-space; the water's position matrix (mtx 0) EQUALS the view matrix.
+- The screen copy is CORRECT: copy5.ppm (the 640x480 EFB grab the water samples)
+  is upright and matches the live screen. Not a copy-content bug.
+- The game's matrices are reproduced EXACTLY: FlipY*C_MTXLightPerspective(60deg,
+  aspect=4/3, 0.5, -0.5, 0.5, 0.5) composed over the dumped view matrix
+  reconstructs the dumped reflection rows (coord 3) to 4 decimals; rows[2] =
+  -view[2]. The matrix composition is NOT the bug.
+- THE BUG, quantified: for on-screen water vertices the REFLECTION samples the
+  copy OUTSIDE [0,1] (copy_u ~ +2.6..+4.2, copy_v ~ -2.4..-4.6 at one camera
+  pairing) -> clamp-to-edge smears. The REFRACTION samples INSIDE [0,1]
+  (copy_u ~ +0.66, copy_v ~ +0.90), which is why it looks fine.
+- Image forensics on the real copy5 (two passes): the reflection's effective
+  screen->copy map is copy_u = 0.8*x (horizontal CORRECT, no flip) but
+  copy_v = y (vertical IDENTITY - NO MIRROR). A correct reflection needs the
+  vertical axis mirrored about the waterline (copy_v ~ 2*WL - y). The water reads
+  its OWN screen row (Fox's) instead of the mirrored row (bridge/sky).
+- AXIS RESOLUTION (the copy is stored ROTATED in the 256x512 texture): the
+  water's copy_u axis (au-driven, au[1]=-0.9375, carries the FlipY Y-flip via
+  rows[1]) maps to the texture COLUMN -> the PPM row -> the SCREEN VERTICAL
+  direction. copy_v (av-driven, av[1]=0, NO Y-flip) maps to the texture ROW ->
+  the PPM column -> the SCREEN HORIZONTAL. So the forensics' "broken vertical
+  axis" IS the water's copy_u (the Y-flip axis). Both methods flag the SAME axis.
+- MECHANISM: the FlipY negative Y-scale flips rows[1], which feeds copy_u (the
+  screen-vertical sample). But the result lands OUT of range / unmirrored instead
+  of a clean Y-mirror: the au/av offset (au[2]=0.9375) does not compensate for
+  the flip, so the screen-vertical sample inverts/displaces onto Fox's own row.
+  The +0.5/+0.5 Krazoa floor (bug 32, same projective path) WORKS because it has
+  NO Y-flip; the water's -0.5 FlipY is the differentiator.
+- FIX DIRECTION: make the reflection sample the Y-flipped screen EXACTLY ONCE.
+  Either compensate the au/av for the flipped rows[1] on the reflection coord, or
+  correct the sign/offset in the reflection's u-vector composition
+  (upload_unit_texmtx, gx_render.c ~3065), or flip the water split's reflection
+  texgen. The matrix itself needs no change. PENDING: the exact one-line change
+  (matrix subagent working the algebra).
+
 ## Session 2026-12-18 (night): what the queue produced
