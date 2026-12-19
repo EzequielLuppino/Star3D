@@ -1953,7 +1953,6 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
                     if (q == 0.0f) continue;
                     cu = (uu[0] * pv[0] + uu[1] * pv[1] + uu[2] * pv[2] + uu[3]) / q;
                     cv = (vv[0] * pv[0] + vv[1] * pv[1] + vv[2] * pv[2] + vv[3]) / q;
-                    (void)c;
                     break;
                 }
                 // Also compute the UNFIXED reflection sample (au[1]*r1 + au[2]*r2) and
@@ -3698,6 +3697,7 @@ static void multipass_prepare(void) {
 // color, blended as the state says. Runs after the combiners and fog are set
 static void water_split_setup(void) {
     s_ws_on = false;
+    s_ws_mirror = false;  // the mirror flag dies with the split (water_split_prepare re-arms it)
     const GxPixelState* px = &g_gx.pixel;
     if (!s_ws_enabled || s_dbg_idcolor || s_raw_draw || s_mp_on || gx_capture_replaces()) return;
     if (px->blend_mode != GX_BM_BLEND || px->blend_src != GX_BL_SRCALPHA || px->blend_dst != GX_BL_INVSRCALPHA ||
