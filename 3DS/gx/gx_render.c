@@ -216,6 +216,9 @@ static C3D_TexEnv s_ws_env[2][GX_PICA_TEV_STAGES];
 // Bug 28: the split's passes draw with the water shader (GX_VSH_WATER) and
 // unit 0 in projection mode, so the PICA divides by q per fragment
 static bool s_ws_proj;                 // The current water split samples projectively
+// The reflection coord's vertical sample is mirrored (bug 28): set when the
+// water split is active and unit 0's texgen is the FlipY reflection
+static bool s_ws_mirror;
 static C3D_Tex s_proj_view[2];         // Per eye: unit 0's texture in projection mode
 static C3D_Tex* s_proj_src[2];         // The texture each view shows
 
@@ -771,7 +774,7 @@ static void set_ws_proj(bool on) {
 
 static void bind_decoded(int u, const GxTexObjData* obj);
 static void bind_texobj(int u, const GxTexObjData* obj);
-static bool upload_unit_texmtx(int s, int coord, float amp, bool pv);
+static bool upload_unit_texmtx(int s, int coord, float amp, bool pv, bool mirror_v);
 static void apply_pixel_state(void);
 
 static void set_combiners(const C3D_TexEnv* env, const u8* buf_mask) {
@@ -809,7 +812,7 @@ static void draw_second_pass(u32 count, const void* indices) {
     } else {
         bind_decoded(u, &g_gx.tex[s_mp.texmap]);
     }
-    upload_unit_texmtx(u, s_mp.texcoord, 0.0f, s_cur_nrm_pv);
+    upload_unit_texmtx(u, s_mp.texcoord, 0.0f, s_cur_nrm_pv, false);
     set_combiners(s_mp.env, s_mp.buf_mask);
     if (s_fog_mode == FOG_MODE_FRAG && s_mp.nout < GX_PICA_TEV_STAGES) {
         C3D_TexEnv env = s_mp_main_env[s_tev_nout];
@@ -846,10 +849,10 @@ static void draw_second_pass(u32 count, const void* indices) {
         else gx_c3d_tex_unbind(u);
         gx_shader_select(state_vsh());
         bool used = u < s_map.unit_count;
-        upload_unit_texmtx(u, used ? s_map.unit_texcoord[u] : -1, used ? s_map.unit_warp[u] : 0.0f, s_cur_nrm_pv);
+        upload_unit_texmtx(u, used ? s_map.unit_texcoord[u] : -1, used ? s_map.unit_warp[u] : 0.0f, s_cur_nrm_pv, false);
     } else {
         bind_decoded(u, &g_gx.tex[s_map.unit_texmap[u]]);
-        upload_unit_texmtx(u, s_map.unit_texcoord[u], s_map.unit_warp[u], s_cur_nrm_pv);
+        upload_unit_texmtx(u, s_map.unit_texcoord[u], s_map.unit_warp[u], s_cur_nrm_pv, false);
     }
     set_combiners(s_mp_main_env, s_mp_main_buf);
     apply_pixel_state();
@@ -860,7 +863,7 @@ static void draw_second_pass(u32 count, const void* indices) {
 // weight alpha * ka over pass 1's reflection * (1 - ka). Fog fades the
 // term toward black, as pass 1 already carries the fog color
 static void draw_water_pass2(u32 count, const void* indices) {
-    upload_unit_texmtx(0, s_ws.refr_texcoord, s_map.unit_warp[s_ws.refr_unit], s_cur_nrm_pv);
+    upload_unit_texmtx(0, s_ws.refr_texcoord, s_map.unit_warp[s_ws.refr_unit], s_cur_nrm_pv, false);
     static const u8 buf[2] = { 0, 0 };
     set_combiners(s_ws_env[1], buf);
     if (s_fog_mode == FOG_MODE_LUT) C3D_FogColor(0);
@@ -868,7 +871,8 @@ static void draw_water_pass2(u32 count, const void* indices) {
     draw_eyes(count, indices);
     PROF_COUNT("gx.water_split_draws", 1);
 
-    upload_unit_texmtx(0, s_map.unit_texcoord[0], s_map.unit_warp[0], s_cur_nrm_pv);
+    // Restore unit 0's reflection texgen (the mirror fix applies again)
+    upload_unit_texmtx(0, s_map.unit_texcoord[0], s_map.unit_warp[0], s_cur_nrm_pv, s_ws_mirror);
     set_combiners(s_ws_env[0], buf);
     apply_pixel_state();
     if (s_fog_mode == FOG_MODE_LUT) C3D_FogColor(s_fog_color);
@@ -1838,7 +1842,12 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
             wv_last = wf;
             // Dump representative vertices across the grid: the first few, the
             // middle, and the last few (the first row alone can be edge cases).
-            u32 picks[12];
+            // The bridge reflection only shows on vertices whose mirror row
+            // (240 - own_y) lands on the bridge, i.e. own_y > ~180 (the pond's
+            // near edge in screen space); the far edge (own_y ~ 74) mirrors to
+            // pond content. Pick the vertices with the largest and smallest own_y
+            // too, so the log covers both.
+            u32 picks[16];
             u32 np = 0;
             u32 third = nv / 3;
             for (u32 k = 0; k < 4 && k < nv; k++) picks[np++] = k;
@@ -1846,6 +1855,36 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
                 for (u32 k = third - 2; k < third + 2 && k < nv; k++) picks[np++] = k;
             }
             for (u32 k = nv < 4 ? nv : nv - 4; k < nv; k++) picks[np++] = k;
+            // extremes of own_y (the screen-vertical position drives the mirror)
+            if (nv > 0) {
+                float lo_y = 1e30f, hi_y = -1e30f;
+                u32 lo_k = 0, hi_k = 0;
+                for (u32 k = 0; k < nv; k++) {
+                    const float* o = packed ? (const float*)((const GxPackedVertex*)ov + k)->pos
+                                            : (const float*)((const GxOutVertex*)ov + k)->pos;
+                    float pv2[4] = { o[0] * (packed ? pos_scale : 1.0f), o[1] * (packed ? pos_scale : 1.0f),
+                                     o[2] * (packed ? pos_scale : 1.0f), 1.0f };
+                    u8 mr = packed ? ((const GxPackedVertex*)ov + k)->idx[0] : ((const GxOutVertex*)ov + k)->idx[0];
+                    float vy = g_gx.xf_mtx[mr + 1][0] * pv2[0] + g_gx.xf_mtx[mr + 1][1] * pv2[1] +
+                               g_gx.xf_mtx[mr + 1][2] * pv2[2] + g_gx.xf_mtx[mr + 1][3] * pv2[3];
+                    float vz = g_gx.xf_mtx[mr + 2][0] * pv2[0] + g_gx.xf_mtx[mr + 2][1] * pv2[1] +
+                               g_gx.xf_mtx[mr + 2][2] * pv2[2] + g_gx.xf_mtx[mr + 2][3] * pv2[3];
+                    float qm = -vz;
+                    if (qm > 1e-6f) {
+                        float sy = 120.0f * (1.0f - 1.7320508f * vy / qm);
+                        if (sy < lo_y) {
+                            lo_y = sy;
+                            lo_k = k;
+                        }
+                        if (sy > hi_y) {
+                            hi_y = sy;
+                            hi_k = k;
+                        }
+                    }
+                }
+                picks[np++] = lo_k;
+                picks[np++] = hi_k;
+            }
             for (u32 pi = 0; pi < np; pi++) {
                 u32 k = picks[pi];
                 float p[3];
@@ -1870,13 +1909,29 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
                 for (int r = 0; r < 3; r++)
                     vs[r] = g_gx.xf_mtx[row + r][0] * pv[0] + g_gx.xf_mtx[row + r][1] * pv[1] +
                             g_gx.xf_mtx[row + r][2] * pv[2] + g_gx.xf_mtx[row + r][3] * pv[3];
+                // The vertex's own screen position (main projection, 400x240, y
+                // down), for the identity/mirror check. The water's position
+                // matrix is the view (matrix 0); cot/aspect from fovY 60, 5:3.
+                float own_x = 0.0f, own_y = 0.0f;
+                {
+                    float qm = -vs[2];
+                    if (qm > 1e-6f) {
+                        const float cot = 1.7320508f, asp = 5.0f / 3.0f;
+                        float xn = (cot / asp) * vs[0] / qm, yn = cot * vs[1] / qm;
+                        own_x = 200.0f * (1.0f + xn);
+                        own_y = 120.0f * (1.0f - yn);
+                    }
+                }
                 // The reflection texgen's sample point for this vertex, using the
                 // live texgen rows + the unit's au/av (the same composition the
                 // shader does). Find the water's reflection coord (a MTX3x4 POS
                 // texgen with a negative rows[1][1], the FlipY signature).
+                // The texgen input is the OBJECT position (pv), exactly like
+                // water.v.pica's dp4 r3.x, texmtx[0], r0 -- NOT the view-space
+                // position: the rows already contain the view (rows = FlipY@V),
+                // so dotting them with vs would apply the view twice (the bug
+                // that made this dump disagree with the hardware, 2026-12-19).
                 float cu = 0.0f, cv = 0.0f;
-                bool have = false;
-                int used_coord = -1;
                 for (int c = 0; c < g_gx.num_texgens; c++) {
                     const GxTexGen* tg = &g_gx.texgen[c];
                     if (tg->func != GX_TG_MTX3x4 || tg->src != GX_TG_POS) continue;
@@ -1894,12 +1949,11 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
                         uu[i] = au[0] * r0[i] + au[1] * (r2[i] - r1[i]) + au[2] * r2[i];
                         vv[i] = av[0] * r0[i] + av[1] * r1[i] + av[2] * r2[i];
                     }
-                    float q = r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3];
+                    float q = r2[0] * pv[0] + r2[1] * pv[1] + r2[2] * pv[2] + r2[3];
                     if (q == 0.0f) continue;
-                    cu = (uu[0] * vs[0] + uu[1] * vs[1] + uu[2] * vs[2] + uu[3]) / q;
-                    cv = (vv[0] * vs[0] + vv[1] * vs[1] + vv[2] * vs[2] + vv[3]) / q;
-                    have = true;
-                    used_coord = c;
+                    cu = (uu[0] * pv[0] + uu[1] * pv[1] + uu[2] * pv[2] + uu[3]) / q;
+                    cv = (vv[0] * pv[0] + vv[1] * pv[1] + vv[2] * pv[2] + vv[3]) / q;
+                    (void)c;
                     break;
                 }
                 // Also compute the UNFIXED reflection sample (au[1]*r1 + au[2]*r2) and
@@ -1916,33 +1970,37 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
                     const float* r2 = g_gx.xf_mtx[tg->mtx + 2];
                     const float* au = s_unit_au[0];
                     const float* av = s_unit_av[0];
-                    float q = r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3];
+                    float q = r2[0] * pv[0] + r2[1] * pv[1] + r2[2] * pv[2] + r2[3];
                     if (q == 0.0f) continue;
                     if (r1[1] < 0.0f) {
                         // the reflection: unfixed + candidate C
-                        cu_unfix = (au[1] * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
-                                    au[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                        cu_unfix = (au[1] * (r1[0] * pv[0] + r1[1] * pv[1] + r1[2] * pv[2] + r1[3]) +
+                                    au[2] * (r2[0] * pv[0] + r2[1] * pv[1] + r2[2] * pv[2] + r2[3])) /
                                    q;
-                        cu_candC = ((-au[1]) * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
-                                    au[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                        cu_candC = ((-au[1]) * (r1[0] * pv[0] + r1[1] * pv[1] + r1[2] * pv[2] + r1[3]) +
+                                    au[2] * (r2[0] * pv[0] + r2[1] * pv[1] + r2[2] * pv[2] + r2[3])) /
                                    q;
                     } else if (!have_refr) {
                         // a positive-Y position texgen = the refraction (Scaled +0.4)
-                        cu_refr = (au[1] * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
-                                   au[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                        cu_refr = (au[1] * (r1[0] * pv[0] + r1[1] * pv[1] + r1[2] * pv[2] + r1[3]) +
+                                   au[2] * (r2[0] * pv[0] + r2[1] * pv[1] + r2[2] * pv[2] + r2[3])) /
                                   q;
-                        cv_refr = (av[0] * (r0[0] * vs[0] + r0[1] * vs[1] + r0[2] * vs[2] + r0[3]) +
-                                   av[1] * (r1[0] * vs[0] + r1[1] * vs[1] + r1[2] * vs[2] + r1[3]) +
-                                   av[2] * (r2[0] * vs[0] + r2[1] * vs[1] + r2[2] * vs[2] + r2[3])) /
+                        cv_refr = (av[0] * (r0[0] * pv[0] + r0[1] * pv[1] + r0[2] * pv[2] + r0[3]) +
+                                   av[1] * (r1[0] * pv[0] + r1[1] * pv[1] + r1[2] * pv[2] + r1[3]) +
+                                   av[2] * (r2[0] * pv[0] + r2[1] * pv[1] + r2[2] * pv[2] + r2[3])) /
                                   q;
                         have_refr = true;
                     }
                 }
+                // The copy inverse (gx_copy.c wide mode, 128x256 texture): the
+                // sample (cu, cv) displays screen pixel (512*(1-cv), 240-256*cu).
+                // "shows" vs the vertex's own position: identity = the bug
+                // (samples own row), 240-own_y = the mirror (the fix).
                 LOG_INFO("wvert",
-                         "frame %lu v%lu obj %.2f %.2f %.2f | vs %.1f %.1f %.1f | cu %.4f cv %.4f | unfixed %.4f "
-                         "candC %.4f | refr %.4f %.4f",
-                         (unsigned long)wf, (unsigned long)k, p[0], p[1], p[2], vs[0], vs[1], vs[2], cu, cv, cu_unfix,
-                         cu_candC, cu_refr, cv_refr);
+                         "frame %lu v%lu obj %.2f %.2f %.2f | vs %.1f %.1f %.1f | own %.1f %.1f | cu %.4f cv %.4f | "
+                         "shows %.1f %.1f | unfixed %.4f candC %.4f | refr %.4f %.4f",
+                         (unsigned long)wf, (unsigned long)k, p[0], p[1], p[2], vs[0], vs[1], vs[2], own_x, own_y, cu,
+                         cv, 512.0f * (1.0f - cv), 240.0f - 256.0f * cu, cu_unfix, cu_candC, cu_refr, cv_refr);
             }
         }
     }
@@ -3105,8 +3163,20 @@ static int nrm_pervertex(const GxTexGen* tg, int coord, float* k) {
 
 // One unit: texture coordinate `coord` (-1 = none) with warp amplitude `amp`.
 // `pv`: normal texgens use the vertex's own position matrix (nrm_pervertex,
-// k = its scale). Returns whether the unit warps
-static bool upload_unit_texmtx(int s, int coord, float amp, bool pv) {
+// k = its scale). `mirror_v`: the water reflection's vertical sample axis
+// (bug 28). The port's screen copy is stored transposed with the screen y
+// running along the texture u axis in REVERSE (gx_copy.c au = (0, -0.9375,
+// 0.9375): screen y = 240 - 256*copy_u), and folding that au into the
+// texgen's u-vector cancels the two negations: a texgen whose t/q has a
+// NEGATIVE slope in the screen y (the water's FlipY matrix, scaleT = -0.5)
+// samples the vertex's own row instead of its mirror, so the pond reads the
+// stretched, repeated Fox of its own screen position. Replacing the u-vector's
+// rows[1] with (rows[2] - rows[1]) turns the sample row into 240 - y_own, the
+// mirror the Krazoa floor's +scale texgens already get for free. Only the
+// water split's reflection coord asks for it (the refraction's +0.4 Scaled
+// matrix and every other copy consumer are untouched).
+// Returns whether the unit warps
+static bool upload_unit_texmtx(int s, int coord, float amp, bool pv, bool mirror_v) {
     static const float ident[3][4] = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 0, 1 } };
     int base = s_loc_texmtx + s * 3;
     const GxTexGen* tg = coord >= 0 ? &g_gx.texgen[coord] : NULL;
@@ -3146,7 +3216,10 @@ static bool upload_unit_texmtx(int s, int coord, float amp, bool pv) {
     for (int c = 0; c < 4; c++) {
         u[c] = au[0] * rows[0][c] + au[1] * rows[1][c] + au[2] * rows[2][c];
         v[c] = av[0] * rows[0][c] + av[1] * rows[1][c] + av[2] * rows[2][c];
+        if (mirror_v) u[c] += au[1] * (rows[2][c] - 2.0f * rows[1][c]);  // rows[1] -> rows[2] - rows[1]
     }
+    // The q row uploaded to the shader is rows[2] regardless (the divide is
+    // unchanged); only the u-vector's rows[1] term differs under mirror_v.
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 0, u[0], u[1], u[2], u[3]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 1, v[0], v[1], v[2], v[3]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 2, rows[2][0], rows[2][1], rows[2][2], rows[2][3]);
@@ -3233,7 +3306,11 @@ static void upload_texmtx(void) {
     bool warp = false;
     for (int s = 0; s < GX_PICA_TEX_UNITS; s++) {
         bool used = s < s_map.unit_count;
-        warp |= upload_unit_texmtx(s, used ? s_map.unit_texcoord[s] : -1, used ? s_map.unit_warp[s] : 0.0f, pv);
+        // Unit 0's reflection coord is mirrored while a water split is active
+        // (bug 28); water_split_prepare re-uploads it with the mirror after
+        // the split is detected, and draw_water_pass2 restores it after pass 2
+        bool mirror = s == 0 && s_ws_mirror && used && s_map.unit_texcoord[0] >= 0;
+        warp |= upload_unit_texmtx(s, used ? s_map.unit_texcoord[s] : -1, used ? s_map.unit_warp[s] : 0.0f, pv, mirror);
     }
 
     // Warp waves (indirect stand-in): wavelengths of 48 and 34 units across
@@ -3674,6 +3751,27 @@ static bool water_proj_ok(void) {
 static void water_split_prepare(void) {
     water_split_setup();
     set_ws_proj(s_ws_on && water_proj_ok());
+    // Bug 28: the reflection coord's vertical sample is mirrored (the u-vector's
+    // rows[1] term becomes rows[2] - rows[1]), so the pond samples 240 - y_own
+    // instead of its own row. upload_texmtx (which ran before this) composes
+    // every unit's texgen with the plain au fold; unit 0's reflection upload is
+    // redone here with the mirror once the split is detected. The refraction
+    // (pass 2, draw_water_pass2) and every other unit are untouched.
+    s_ws_mirror = false;
+    if (s_ws_on) {
+        int c0 = s_map.unit_texcoord[0];
+        if (c0 >= 0 && c0 < g_gx.num_texgens) {
+            const GxTexGen* tg = &g_gx.texgen[c0];
+            // The FlipY reflection: a 3x4 position texgen whose rows[1] Y scale
+            // is negative (the water's signature; the refraction's is positive)
+            if (tg->func == GX_TG_MTX3x4 && tg->src == GX_TG_POS && tg->mtx < GX_IDENTITY &&
+                tg->mtx + 3 <= GX_XF_MTX_ROWS && g_gx.xf_mtx[tg->mtx + 1][1] < 0.0f) {
+                s_ws_mirror = true;
+                upload_unit_texmtx(0, c0, s_map.unit_warp[0], s_cur_nrm_pv, true);
+                PROF_COUNT("gx.water_mirror_uploads", 1);
+            }
+        }
+    }
 }
 
 // --- Render census (mark snapshot) ---------------------------------------------
@@ -4056,7 +4154,24 @@ const GxUnitMap* gx_render_unit_map(void) { return &s_map; }
 
 const GxUnitMap* gx_render_prepare(void) {
     u32 dirty = g_gx.dirty;
-    if (!dirty) return &s_map;
+    if (!dirty) {
+        // Steady frame: GX state did not change, but the water split is still
+        // active, and draw_water_pass2's restore leaves the reflection uniform
+        // for the next frame's pass 1. Keep the mirror flag alive and re-apply
+        // it: nothing else runs on such frames, so the flag would otherwise go
+        // stale (or, with the fix, pass 1 would sample unmirrored again).
+        if (s_ws_on && s_ws_mirror) {
+            int c0 = s_map.unit_texcoord[0];
+            if (c0 >= 0 && c0 < g_gx.num_texgens) {
+                const GxTexGen* tg = &g_gx.texgen[c0];
+                if (tg->func == GX_TG_MTX3x4 && tg->src == GX_TG_POS && tg->mtx < GX_IDENTITY &&
+                    tg->mtx + 3 <= GX_XF_MTX_ROWS && g_gx.xf_mtx[tg->mtx + 1][1] < 0.0f) {
+                    upload_unit_texmtx(0, c0, s_map.unit_warp[0], s_cur_nrm_pv, true);
+                }
+            }
+        }
+        return &s_map;
+    }
     GX_PROF_ZONE("gx.prepare");
     static int s_sc_on = -1;
     CFG_LIVE(s_sc_on, cfg_int("S3D_STATE_CENSUS", 0));

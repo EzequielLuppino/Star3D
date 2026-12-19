@@ -27,7 +27,20 @@ State when paused:
 - To resume: reload `spot water`, freeze 0, walk S3D_WATER_TESS 16/8/4/2 with
   the user, pick the default. The A/B entry S3D_WATER_TESS_AB exists (16/8/4/2/1).
 
-## DETOUR (current): water reflection visual bug
+## DETOUR (RESOLVED 2026-12-19): water reflection visual bug
+
+FIXED and verified on hardware (build 1138CF02). Root cause: the fold's
+`au[1] = -0.9375` sign and the transposed copy's reversed-column layout cancel
+exactly, so the screen sample equals the texgen output `(S, T)`. The FlipY
+matrix's `scaleT = -0.5` lands `T` on the vertex's OWN screen row (feedback =
+"stretched, repeated Fox") instead of `1 - sv0` (the mirror the bug 32 floor's
+`+0.5` matrix gets for free through the same fold). Fix: `upload_unit_texmtx`
+gained a `mirror_v` argument that replaces the u-vector's rows[1] term with
+`rows[2] - rows[1]`, turning the sample row into `240 - y_own`. `s_ws_mirror`
+is set in `water_split_prepare` (FlipY signature on unit 0), applied by
+`upload_texmtx`, re-applied by `draw_water_pass2`'s restore, and re-applied on
+steady frames in `gx_render_prepare`'s early return. See OPEN_BUGS.md bug 28
+(2026-12-19 addendum). History below.
 
 User report: "there is a visual bug on the reflection that makes the water
 reflection look wrong (was always there, not new)." Wrong orientation/offset at
