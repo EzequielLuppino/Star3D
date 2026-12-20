@@ -5,6 +5,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/iosupport.h>
 
 #include "bench.h"
 #include "config.h"
@@ -64,6 +65,46 @@ static void load_env_file(void) {
         LOG_INFO("init", "env %s=%s", line, eq + 1);
     }
     fclose(f);
+}
+
+// Game data problems found at boot are shown on the bottom screen, not only
+// written to the log: a player with a missing or outdated gamedata folder
+// never reads Star3D.log. Fatal: START exits. Otherwise A continues (START
+// still exits). Runs before gx_init, so the bottom screen is free; the libctru
+// console is torn down again and the screen restored to gfxInitDefault's
+// format before the game's HUD takes it. (PocketPort Anything's pack audit
+// rule, POCKETPORT_NOTES.md section 6: an actionable error, not a log line.)
+// consoleInit takes over stdout and stderr; both are put back afterwards so
+// stderr keeps going into the log (log_capture_stderr).
+
+static void data_notice(const char* title, const char* body, bool fatal) {
+    log_flush();
+    bool own_console = cfg_bool("S3D_BOTTOM_HUD", true);  // Else the debug console is already there
+    static PrintConsole notice;  // libctru keeps a pointer to it
+    const devoptab_t* saved_out = devoptab_list[STD_OUT];
+    const devoptab_t* saved_err = devoptab_list[STD_ERR];
+    if (own_console) consoleInit(GFX_BOTTOM, &notice);
+    printf("\x1b[2J\x1b[1;1H\x1b[%sm%s\x1b[0m\n\n%s\n\n%s\n", fatal ? "31" : "33", title, body,
+           fatal ? "Press START to exit." : "A: play anyway    START: exit");
+    bool quit = true;
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 down = hidKeysDown();
+        if (down & KEY_START) break;
+        if (!fatal && (down & KEY_A)) { quit = false; break; }
+        gspWaitForVBlank();
+    }
+    LOG_INFO("init", "game data notice: %s", quit ? "exit" : "play anyway");
+    if (quit) port_shutdown_and_exit(1);
+    if (own_console) {
+        printf("\x1b[2J");
+        gfxSetScreenFormat(GFX_BOTTOM, GSP_BGR8_OES);
+        gfxSetDoubleBuffering(GFX_BOTTOM, true);
+        devoptab_list[STD_OUT] = saved_out;
+        devoptab_list[STD_ERR] = saved_err;
+    } else {
+        printf("\x1b[2J\x1b[1;1H");
+    }
 }
 
 // The 400x240 top screen is 5:3. By default the game runs in its 16:9 mode
@@ -249,6 +290,14 @@ int main(void) {
             LOG_ERROR("init", "no game data (0x%08X): this build embeds none and the SD card has none. "
                               "Extract the release file star3d-gamedata.zip to the SD card's root "
                               "(sdmc:/3ds/star3d/gamedata/romfs.bin)", (unsigned)rc);
+            data_notice("Star 3D: no game data found",
+                        "Make the game data from your own disc\n"
+                        "image (build menu: Game data) and\n"
+                        "extract star3d-gamedata.zip to the\n"
+                        "root of the SD card, so this file\n"
+                        "exists:\n\n"
+                        "  sdmc:/3ds/star3d/gamedata/romfs.bin",
+                        true);
         }
     }
     if (R_SUCCEEDED(rc)) {
@@ -276,6 +325,17 @@ int main(void) {
             LOG_ERROR("init", "game data is OLDER than this build (data %ld, build %d): "
                               "update sdmc:/3ds/star3d/gamedata/ from the newest star3d-gamedata.zip",
                       data_version, (int)S3D_DATA_VERSION);
+            char body[400];
+            snprintf(body, sizeof(body),
+                     "The game data on the SD card is older\n"
+                     "than this build (data version %ld,\n"
+                     "build needs %d). Expect missing or\n"
+                     "broken graphics, sound or crashes.\n\n"
+                     "Extract the newest star3d-gamedata.zip\n"
+                     "to the root of the SD card (it\n"
+                     "replaces sdmc:/3ds/star3d/gamedata/).",
+                     data_version, (int)S3D_DATA_VERSION);
+            data_notice("Star 3D: game data out of date", body, false);
         } else if (data_version > S3D_DATA_VERSION) {
             LOG_WARN("init", "game data is newer than this build (data %ld, build %d)", data_version, (int)S3D_DATA_VERSION);
 #endif

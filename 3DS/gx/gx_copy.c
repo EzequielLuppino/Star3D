@@ -32,9 +32,12 @@
 
 #define MAX_COPIES        64
 #define EXPIRE_FRAMES     300  // Copies not refreshed for this long are freed
-// citro3d's GX command queue holds 32 entries and panics when full; the frame
-// itself needs a few (clear, command list, display transfer)
-#define QUEUE_BUDGET      24
+// GX command queue entries the copies of one frame may use. Was 24 when
+// citro3d's own 32-entry queue was in use; gx_c3d_queue.c's queue has 256
+// entries (48 kept free before a frame or split adds more). At the 3D hub 24
+// skipped the 640x480 reflection copy every frame (gx.copytex_over_budget,
+// "kept stale"; perf loop 2026-12-20), so 64
+#define QUEUE_BUDGET      64
 
 
 static GxCopyTex s_copies[MAX_COPIES];

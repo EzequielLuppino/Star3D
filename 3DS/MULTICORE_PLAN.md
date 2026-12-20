@@ -4710,3 +4710,190 @@ with the slider up from boot and raised later.
 settings. The best mix of cuts tried (water detail 0, object distance 50% on top
 of Low, no plants; before lean shaders were on) ran at 26.8 fps. The user keeps
 their own object distance.
+
+## Perf loop (started 2026-12-20)
+
+One idea per round: price its ceiling with a debug switch at a frozen spot,
+build it only if the ceiling is worth it, keep or revert, write it down here.
+Order agreed with the user: per-pixel lighting, compiler (PGO/LTO/-O level),
+map distance LOD + cheaper second eye, material cache, patch back-face culling,
+prebuilt command lists (DRAWCALL_PLAN Phase 3).
+
+### Round 1: lighting off the vertex shader (build D14B35E4) — parked
+
+`S3D_DBG_NOLIGHT` (testing, live, gx_render.c upload_lighting): 1 = no vertex
+lighting at all, lit draws take the unlit shader (wrong picture, the ceiling);
+2 = lighting off but the lit shader outputs the fragment lighting normal
+quaternion (the vertex side of per-pixel lighting). `spot load hub`, frozen,
+slider 1.00, 554 draws, 120k idx/f, 3 rounds each within 0.5 ms:
+
+| S3D_DBG_NOLIGHT | frame ms | GPU ms |
+|---|---|---|
+| 0 | 46.24 | 41.62 |
+| 2 | 43.53 | 39.05 |
+| 1 | 41.79 | 37.36 |
+
+Moving channel 0 diffuse to fragment lighting (primary colour; channel 1
+specular already uses the secondary, setup_spec_lights) would save at most
+2.6 ms of vertex work, minus the per-pixel lighting unit's cost (not priced)
+and with the GX light model (material/ambient sources, alpha channel, the
+fog light sharing the environment) to match visually. Parked at an estimated
+1-2 ms net behind cheaper levers.
+
+### Round 2: compiler levels (builds 0C44FB13, 552C94BA, 37896FEC) — small, CPU only
+
+New: `S3D_STEREO_FORCE=2` forces 2D, and the switch is now live, so one bench
+gives 3D and 2D: `bench 90 4 S3D_STEREO_FORCE 1 2` at `spot load hub`. In 2D
+the frame is CPU-bound (frame ~38.9, GPU ~28.7), in 3D GPU-bound.
+
+**Makefile bug found:** `FOX_CFLAGS := ... $(FOX_OPT)` came before
+`FOX_OPT ?= -O3`, so FOX_OPT was empty at the := and the game code has always
+built at -O2 (a "-O2" build had the same build id as the default). Fixed:
+FOX_OPT is defined first, default kept at -O2 (the level everything so far was
+tested at). New `PORT_OPT` for our own code. Make does not track FOX_OPT:
+move build-docker/us_3ds/fox away to rebuild the game objects.
+
+| build | 3D frame / GPU | 2D frame / GPU |
+|---|---|---|
+| game -O2 (the old default), port -O2 | 46.23 / 41.66 | 38.90 / 28.69 |
+| same, second run (noise) | 46.09 / 41.38 | 38.75 / 28.52 |
+| game -O3 | 46.14 / 41.64 | 38.24 / 28.86 |
+| game -O3, port -O3 | 46.42 / 41.92 | 38.14 / 29.21 |
+
+Game -O3: about -0.6 ms in 2D (the game thread's own time ~-1.1 ms), nothing
+in 3D. Port -O3 on top: noise. -O3 on the decomp needs a play-through first
+(the -fno-aggressive-loop-optimizations story above shows how GCC's
+assumptions can break this code). PGO not attempted: it can only help the
+CPU side, and the CPU is not the wall in 3D.
+
+### Round 3: distant geometry at half detail (build F9C5BA44) — worth building
+
+`spot load hub`, frozen, 3D. `S3D_DBG_FAR2=D` (second eye skips cached draws
+wholly beyond view distance D) and the new `S3D_DBG_FARHALF=D` (testing,
+live, gx_render.c draw_eyes: cached draws beyond D draw only the first half of
+their triangles, in both eyes: holes, but the cost of a half-detail level):
+
+| D | FAR2 frame / GPU | FARHALF frame / GPU |
+|---|---|---|
+| off | 46.24 / 41.67 | 46.26 / 41.65 |
+| 1600 | 44.27 / 39.86 | 44.56 / 40.16 |
+| 800 | 39.46 / 34.80 | 40.00 / 34.59 |
+| 400 | 37.21 / 31.22 | 39.43 / 31.51 |
+| 200 | 36.74 / 28.89 | 39.31 / 28.84 |
+
+- A half-detail level for cached draws beyond 800 is worth about -6.3 ms of
+  frame (-7 ms GPU), the largest lever found since the water tess cache. At
+  400 the frame meets the CPU wall (~39 ms) and stops following the GPU.
+- Half detail in both eyes costs about the same as skipping the distance in
+  the second eye (FAR2), without FAR2's colour/depth copy problem.
+- Next: build the level. Candidate design: a second index buffer per cached
+  segment, made by half-edge collapse over the entry's own vertices (no new
+  vertex data), picked per draw by g_gx_draw_w with hysteresis.
+
+**Correction (same day): FARHALF also halved the water tessellation.**
+Tessellated water goes through draw_eyes too, and the hub pond is beyond 800.
+With `S3D_WATER_TESS=1`: FARHALF 0 / 800 = frame 40.70 / 39.17, GPU 35.62 /
+28.91. So of the -6.3 ms, ~5.4 ms was the water (S3D_WATER_TESS 8 -> 1 alone:
+46.1 -> 40.7 ms); halving the far geometry still saves ~6.7 ms of GPU, but the
+frame then sits on the CPU wall (~39 ms).
+
+### Round 3b: on-console distance LOD (built, default off)
+
+`gx/gx_lod.c` (host test: `tools/native/lod_test.c`, passes: shape, outline,
+no holes, triangle soup) simplifies a cached segment by quadric half-edge
+collapses over its own vertices: identical vertex records merged first,
+positions with differing records (texture seams) and border corners locked,
+border vertices slide only along straight borders. gx_dlcache.c queues static
+entries drawn beyond 3/4 of `S3D_LOD_DIST`, a priority-0x3F thread on core 2
+builds them (0.2-2 ms per entry), draws beyond the distance use the LOD
+indices (90% hysteresis, from FCRAM: not in the VRAM mirror). Settings (live):
+S3D_LOD_DIST (default 0 = off), S3D_LOD_PCT (50), S3D_LOD_ERR_X1000 (20),
+S3D_LOD_KEY (seam key: 0 all attributes, 1 no normal, 2 no normal/colour).
+Also fixed on the way: gx_vtx.c left texture coordinates of unused units as
+leftovers of earlier vertices; now zero, so identical vertices compare equal.
+
+Hub, far tris (`dl.far_tris`) ~10.1k/frame beyond 800. Saved per frame:
+err 2% 527, 10% 787, 30% 1659 (S3D_LOD_KEY 1/2: no real change, the seams
+are texture coordinates). These GameCube meshes are small, already reduced
+at build time and seam-bound, so they simplify little. Bench, err 10%:
+S3D_LOD_DIST 0 / 800 = 46.16 / 45.99 ms (-0.17). Kept off by default: it can
+only show once the frame stops sitting on the CPU wall.
+
+### Round 3c: water tessellation by distance — worth it, needs an eyeball
+
+`S3D_WATER_TESS_DIST=D` (live, gx_render.c water_tessellate, default 0):
+beyond view distance D the tessellation level is capped at
+S3D_WATER_TESS * D / distance. Hub (stereo profile S3D_WATER_TESS 8):
+
+| D | 0 | 800 | 400 | 200 | 100 | 50 |
+|---|---|---|---|---|---|---|
+| frame ms | 46.13-46.38 | 46.40 | 46.06 | 44.25-44.32 | 42.20 | 41.22 |
+| GPU ms | 41.61-41.82 | 41.70 | 41.53 | 39.66-39.73 | 37.42 | 36.34 |
+
+The pond's level is already below 8 (edge length and triangle budget), so
+the cap bites from ~200 down. The wave length follows the level
+(water_ofs_setup), so a level step can change the far wave pattern: the
+default waits for the user's look at the pond (spot `water`) with D = 100/50.
+
+**Verdict (2026-12-20): default S3D_WATER_TESS_DIST=50.** The user watched
+the live pond (spot `water`, freeze 0) with off and 50: no visible change.
+Water spot bench, 0 / 50: frame 31.15 / 31.19 ms, GPU 24.29 / 23.53 (near
+pond, CPU-bound view: harmless); hub: 46.1 -> 41.2 ms.
+
+### Round 6 pricing: prebuilt command lists (2026-12-20, build 514BD446 / C6CA5969)
+
+After the water default the 3D hub is render-thread bound (frame 42.5,
+GPU 35.3; game thread waits ~6.6 ms on the fence). S3D_DLCALL_PROFILE=1 +
+S3D_PROBE=3, frozen 3D hub, ms per frame:
+- dlcall 29.5 over 379 calls: prepare 7.36, lookup 2.26, dlb 0.48,
+  validate 0.88, gather 2.30, draws 10.70, uncached 4.93, rest 0.59.
+- drawc 9.8 over 401 cached draws (~24 us each, both eyes): draw 8.0.
+- Sampler: gx.dl.uncached 4.7, c3d.uniforms 4.0, gx.draw 3.2,
+  gx.dl.segment 3.0, gx.displaylist 2.3, gather16 2.15, lookup ~2,
+  state delta ~2, GXCopyTex 1.4, tev.apply 1.4, prepare 1.2, texmtx 1.1,
+  draw.update 0.9, bindtex 0.8 ...
+A prebuilt command list replaces the submission (gx.draw + update + submit
+~4.6, part of dl.segment and of the uniforms): realistic -4..6 ms of render
+thread, high risk (citro3d command buffer splitting, real-HW CMDBUF jump
+behaviour). State setup (~5 ms) follows the game's material and stays.
+
+Cheap wins found while pricing:
+- **S3D_EYE_PROJ_SKIP (default 1, live)**: draw_eyes re-uploaded the 4x4
+  projection for each eye of every draw, though both eyes share it
+  (perspective: parallax from the stereo uniform). Now skipped when
+  citro3d's uniform shadow already holds it: 1038 uploads/frame skipped,
+  frame 42.71 -> 42.16 ms, GPU 36.85 -> 36.41.
+- **gx.dl.uncached 4.7 ms = the star field drawn at 15:00**: the night-only
+  gate (S3D_STARS=2, commits bb5b242..cf6c859) is missing from the working
+  tree (uncommitted changes that predate this session remove it from
+  gx_init.c and patches/main/lightmap.c.sed). Raised with the user.
+
+**Star gate restored (2026-12-20, build 6A37D1DB, user's go).** The
+S3D_STARS block of gx_init.c and patches/main/lightmap.c.sed taken back from
+HEAD (the rest of the pre-session uncommitted edits left alone). Hub, frozen,
+`bench 90 4 S3D_STEREO_FORCE 1 2`: 3D 42.2 -> 39.16 ms (GPU 34.94), 2D
+38.7 -> 32.96 ms (GPU 24.49), 463/494 draws (the 92 star lists gone).
+Loop total so far at this spot: 3D 46.2 -> 39.2 ms (21.6 -> 25.5 fps),
+2D 38.9 -> 33.0 ms (25.7 -> 30.3 fps).
+
+### Cheap render-thread items (2026-12-20, after the star gate)
+
+Fresh profile (frozen 3D hub, stars gated): dlcall 23.7 ms over ~378
+calls (prepare 6.8, lookup 2.1, gather 2.2, draws 10.6, uncached 0);
+sampler: GPU wait (previous frame) 4.3, gx.draw 3.1, c3d.uniforms 3.0,
+dl.segment 2.9, GXCopyTex 2.7, gather16 2.05, state delta 1.8, lookup 1.8.
+
+- **Copy queue budget 24 -> 64 (gx_copy.c QUEUE_BUDGET), correctness.** At
+  the 3D hub the 640x480 reflection copy was skipped every frame
+  (gx.copytex_over_budget 1/frame, "kept stale"): the 24 dates from
+  citro3d's 32-entry queue; gx_c3d_queue.c has 256. Costs the copy it now
+  makes: 3D 39.16 -> 40.48 ms, 2D unchanged (build DC923E59).
+- **Probe key array for find_slot: no gain** (3D 40.41/40.56, 2D
+  33.11/33.23), removed. The lookup cost is not the probe.
+- **vertex_state_hash is recomputed for ~361 of ~399 calls a frame**
+  (new counter dl.vstate_rehash), the formats themselves change for ~314
+  (a memo by content: no gain, removed).
+- **S3D_DL_VFMT_USED (default 1, live): hash only the formats of enabled
+  attributes.** Disabled attributes are never decoded, so states differing
+  only there now share one entry. Two runs, both orders: 2D 33.33/33.41 ->
+  31.66/32.09 ms; 3D unchanged (40.81/41.20 vs 41.22/41.25). Build 71A210D0.

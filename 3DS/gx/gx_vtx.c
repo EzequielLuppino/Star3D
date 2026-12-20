@@ -758,6 +758,9 @@ void gx_vtx_draw_stream(GXPrimitive prim, u8 vtxfmt, u16 count, const u8* data, 
                 tc[1] = o->color[1] / 255.0f;
             }
         }
+        // Unused slots are zero, not leftovers of an earlier vertex: identical
+        // vertices then compare equal (distance LOD record merging, gx_lod.c)
+        for (int s = map->unit_count; s < GX_PICA_TEX_UNITS; s++) o->tc[s][0] = o->tc[s][1] = 0.0f;
     }
 
     if (dump_clr && count) {

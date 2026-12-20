@@ -22,6 +22,7 @@
 #include "dl_guard.h"
 #include "gx_diag.h"
 #include "gx_internal.h"
+#include "gx_lod.h"
 #include "heaptrack_3ds.h"
 #include "log.h"
 
@@ -143,6 +144,7 @@ typedef struct {
     void* bt_mem;
     u16* bt_idx;
     u32 trust_until;  // Content hashes skipped until this frame (S3D_DL_TRUST)
+    u32 trust_gen;    // Heap page generations of the list and its arrays when trusted
     // VRAM mirror of mem (S3D_DL_VRAM): the GPU fetches vertices ~40% faster
     // from VRAM than from FCRAM (MULTICORE_PLAN.md, vertex bench). The GPU
     // reads the mirror once the frame that queued its copy is done; the CPU
@@ -151,6 +153,15 @@ typedef struct {
     u32 mem_bytes;   // Size of mem
     float bs[4];     // Bounding sphere of the recorded positions (model space), w = radius
     u8 bs_mtx;       // Position matrix row of the first vertex
+    // Distance LOD (S3D_LOD_DIST, gx_lod.c): indices with fewer triangles over
+    // the same vertices, at the same offsets as `indices` (lod_icount[s] of
+    // them from segs[s].istart; 0 = the segment draws in full)
+    u16* lod_idx;       // Linear memory, or NULL
+    u16* lod_icount;    // Per segment (malloc)
+    u32 lod_bytes;      // Linear bytes of lod_idx (counted in s_cache_bytes)
+    u32 lod_id;         // Job id while queued or running (0 = none); moves with the entry
+    u8 lod_state;       // LOD_NONE / LOD_QUEUED / LOD_READY / LOD_NO
+    u8 lod_far;         // Hysteresis: currently drawn with the LOD
     u32 vram_frame;  // Render frame whose queue holds the copy
     u32 vram_seen;   // Last frame counted in vram_heat
     u16 vram_heat;   // Frames this entry was drawn in, towards promotion
@@ -179,6 +190,7 @@ struct DlRecorder {
 };
 
 static DlEntry s_entries[DLCACHE_SLOTS];
+
 static void vram_drop(DlEntry* e);
 static u32 s_cache_bytes;
 static u32 s_table_full, s_pool_resets, s_rehashes, s_rehash_dropped;
@@ -224,15 +236,33 @@ static u32 vertex_state_hash(void) {
     static u32 cached_gen = 0xFFFFFFFF;
     static u32 cached_hash;
     if (cached_gen == g_gx.vtx_gen) return cached_hash;
+    PROF_COUNT("dl.vstate_rehash", 1);
 
     u32 h = 2166136261u;
     for (int i = 0; i < GX_NUM_ATTR; i++) h = mix(h, g_gx.vtx_desc[i]);
-    // Vertex formats hashed a word at a time (sizeof is a multiple of 4)
-    const u8* fmt = (const u8*)g_gx.vtx_fmt;
-    for (u32 i = 0; i + 4 <= sizeof(g_gx.vtx_fmt); i += 4) {
-        u32 w;
-        memcpy(&w, fmt + i, 4);
-        h = mix(h, w);
+    // Vertex formats. The game changes some vertex state before nearly every
+    // object (dl.vstate_rehash ~360 of ~400 calls a frame at the hub), and the
+    // formats themselves too (a memo by content did not help: ~314 changes).
+    // Only the formats of attributes the descriptor enables can change what
+    // a list decodes to, so only those are hashed (S3D_DL_VFMT_USED, live;
+    // 0 = every format word, as before; perf loop 2026-12-20)
+    static int used_only = 1;
+    CFG_LIVE(used_only, cfg_int("S3D_DL_VFMT_USED", 1));
+    if (used_only) {
+        for (int a = 0; a < GX_NUM_ATTR; a++) {
+            if (g_gx.vtx_desc[a] == GX_NONE) continue;
+            for (int f = 0; f < GX_NUM_VTXFMT; f++) {
+                const GxAttrFmt* af = &g_gx.vtx_fmt[f][a];
+                h = mix(h, (u32)af->cnt | ((u32)af->type << 8) | ((u32)af->frac << 16) | ((u32)a << 24));
+            }
+        }
+    } else {
+        const u8* fmt = (const u8*)g_gx.vtx_fmt;
+        for (u32 i = 0; i + 4 <= sizeof(g_gx.vtx_fmt); i += 4) {
+            u32 w;
+            memcpy(&w, fmt + i, 4);
+            h = mix(h, w);
+        }
     }
     for (int a = GX_VA_POS; a <= GX_VA_TEX7; a++) {
         const GxArray* arr = &g_gx.arrays[a];
@@ -258,6 +288,44 @@ static u32 unit_map_hash(const GxUnitMap* map) {
         h = mix(h, coord >= 0 && coord < g_gx.num_texgens ? g_gx.texgen[coord].src : 0xFF);
     }
     return h;
+}
+
+// --- Heap page generations ------------------------------------------------------
+// A trusted entry skips the content hashes of its list and arrays. If the game
+// frees the memory they lived in and a new list or array lands at the same
+// address, that skip would replay stale geometry. mmFree (patches/main/mm.c.sed)
+// bumps the generation of every 4 KB page of the freed block; an entry keeps
+// trust only while the start pages of its list and arrays have not changed
+// since it was last validated. The start page is enough: a list or array lies
+// inside one allocation, so freeing that allocation bumps its start page.
+// Pages hash into a fixed table, so aliasing only costs an extra re-check.
+// Same idea as the generation-checked handles of PocketPort Anything's
+// pp_arena.c (POCKETPORT_NOTES.md section 6). Written on the game thread,
+// read on the render thread: u16 stores, and a stale read at worst trusts
+// for one more frame, before the reused memory can reach a recorded call.
+#define DL_PAGE_SHIFT 12
+#define DL_PAGE_GENS  8192  // 16 KB table
+static volatile u16 s_page_gen[DL_PAGE_GENS];
+static volatile u32 s_heap_frees;
+
+void gx_dl_heap_freed(const void* p, u32 size) {
+    if (!p || !size) return;
+    uintptr_t first = (uintptr_t)p >> DL_PAGE_SHIFT, last = ((uintptr_t)p + size - 1) >> DL_PAGE_SHIFT;
+    if (last - first >= DL_PAGE_GENS) last = first + DL_PAGE_GENS - 1;  // Every slot once is enough
+    for (uintptr_t pg = first; pg <= last; pg++) s_page_gen[pg & (DL_PAGE_GENS - 1)]++;
+    s_heap_frees++;
+}
+
+static inline u32 page_gen(const void* p) {
+    return s_page_gen[((uintptr_t)p >> DL_PAGE_SHIFT) & (DL_PAGE_GENS - 1)];
+}
+
+// Combined generation of an entry's list and array start pages. A bump on any
+// of them changes the sum (at most 1 + DLCACHE_MAX_ARRAYS terms, each a u16)
+static u32 entry_gen(const DlEntry* e, const void* list) {
+    u32 g = page_gen(list);
+    for (int i = 0; i < e->array_count; i++) g = g * 65537u + page_gen(e->arrays[i].data);
+    return g;
 }
 
 u32 gx_dl_list_hash(const void* list, u32 nbytes) {
@@ -398,7 +466,11 @@ void gx_dlrec_array(DlRecorder* rec, int attr) {
 // garbage indices; on a real New 3DS that hung the GPU in the hub. With GPU
 // pipelining that can be the previous frame too, so the fence decides
 // (gx_gpu_free_linear, gx_init.c)
+enum { LOD_NONE, LOD_QUEUED, LOD_READY, LOD_NO };
+static void lod_drop(DlEntry* e);
+
 static void free_entry(DlEntry* e) {
+    lod_drop(e);
     gx_water_tess_invalidate(e);  // Its cached tessellations key on this entry
     vram_drop(e);
     e->vram_heat = 0;
@@ -473,7 +545,7 @@ static void make_room(u32 needed) {
 static u32 entry_heap_bytes(const DlEntry* e) {
     const void* p[] = {e->segs, e->ops, e->pos_idx, e->nrm_idx, e->runs, e->pos_snap, e->nrm_snap,
                        e->pos_map_off, e->pos_map, e->nrm_map_off, e->nrm_map, e->pos_refs, e->nrm_refs,
-                       e->pos_hot, e->nrm_hot, e->pos_hot_list, e->nrm_hot_list};
+                       e->pos_hot, e->nrm_hot, e->pos_hot_list, e->nrm_hot_list, e->lod_icount};
     u32 n = 0;
     for (u32 i = 0; i < sizeof(p) / sizeof(p[0]); i++)
         if (p[i]) n += malloc_usable_size((void*)p[i]);
@@ -763,6 +835,7 @@ static bool store_recording(DlEntry* e, const DlRecorder* rec) {
     }
 
     vram_drop(e);  // Normally gone with free_entry already
+    lod_drop(e);
     e->vram_heat = 0;
     e->mem = mem;
     e->mem_bytes = bytes;
@@ -1356,6 +1429,340 @@ static void entry_sphere(DlEntry* e, const DlRecorder* rec) {
     e->bs_mtx = rec->vcount ? rec->verts[0].idx[0] : 0;
 }
 
+// --- Distance LOD (S3D_LOD_DIST) ----------------------------------------------------
+//
+// Perf loop round 3 (MULTICORE_PLAN.md): drawing half the triangles of cached
+// draws beyond view distance 800 measured -6.3 ms of frame at the 3D hub. A
+// static entry drawn beyond 3/4 of the LOD distance is queued; a low-priority
+// thread on core 2 (it runs while the render thread waits for the GPU)
+// simplifies each segment with gx_lod_simplify over a copy of its positions,
+// and the render thread installs the result at the next frame boundary. Draws
+// whose nearest point (near_w) is beyond S3D_LOD_DIST use the LOD indices,
+// back to full detail below 90% of it. One job at a time; the job owns copies
+// only, and an entry freed or re-recorded meanwhile drops the result (lod_id).
+//
+// Settings (live): S3D_LOD_DIST view distance (0 = off), S3D_LOD_PCT target
+// triangles kept (default 50), S3D_LOD_ERR_X1000 error limit as a fraction of
+// the segment's half diagonal (default 20 = 2%).
+
+#define LOD_QUEUE 64
+#define LOD_MIN_TRIS 32  // Smaller segments draw in full
+
+typedef struct {
+    u32 id;
+    DlEntry* e;           // Where the entry was when queued (re-found by id if the table moved)
+    u32 nseg;
+    u32 total_idx;        // Index count of the entry (offsets as in its `indices`)
+    DlSegment* segs;      // Copy
+    float* pos;           // Positions of every segment's vertices (segment-local), concatenated
+    uint64_t* key;        // Per vertex there: hash of the whole vertex record (identical records merge)
+    u32* seg_pos;         // Per segment: first vertex in pos, vertex count (0 = skip)
+    u32* seg_nv;
+    u16* in;              // Copy of the entry's indices
+    u16* out;             // Result, same offsets
+    u16* out_count;       // Per segment (0 = keep full)
+    float ratio, err;
+    volatile u32 state;   // 0 idle, 1 running, 2 done
+    u32 tris_in, tris_out;
+    u64 ticks;
+    // Diagnostics: segments skipped (small, mixed matrices) and the summed stats
+    u32 seg_small, seg_mtx, seg_tried, seg_reduced;
+    GxLodStats sum;
+} LodJob;
+
+static LodJob s_lod_job;
+static DlEntry* s_lod_queue[LOD_QUEUE];
+static u32 s_lod_queue_id[LOD_QUEUE];
+static u32 s_lod_qn, s_lod_next_id;
+static Thread s_lod_thread;
+static LightEvent s_lod_event;
+static int s_lod_dist, s_lod_pct = 50, s_lod_err = 20, s_lod_key;
+static u32 s_lod_built, s_lod_none, s_lod_dropped;
+
+static void lod_drop(DlEntry* e) {
+    if (e->lod_idx) gx_gpu_free_linear(e->lod_idx, e->last_used);
+    s_cache_bytes -= e->lod_bytes;
+    free(e->lod_icount);
+    e->lod_idx = NULL;
+    e->lod_icount = NULL;
+    e->lod_bytes = 0;
+    e->lod_id = 0;
+    e->lod_state = LOD_NONE;
+    e->lod_far = 0;
+}
+
+static void lod_job_free(LodJob* j) {
+    free(j->segs); free(j->pos); free(j->key); free(j->seg_pos); free(j->seg_nv); free(j->in); free(j->out); free(j->out_count);
+    j->segs = NULL; j->pos = NULL; j->key = NULL; j->seg_pos = NULL; j->seg_nv = NULL; j->in = NULL; j->out = NULL;
+    j->out_count = NULL;
+}
+
+// Core 2, below the render thread: owns s_lod_job while state == 1
+static void lod_thread_main(void* arg) {
+    (void)arg;
+    for (;;) {
+        LightEvent_Wait(&s_lod_event);
+        LodJob* j = &s_lod_job;
+        if (j->state != 1) continue;
+        __dmb();
+        u64 t0 = svcGetSystemTick();
+        j->tris_in = j->tris_out = 0;
+        j->seg_tried = j->seg_reduced = 0;
+        memset(&j->sum, 0, sizeof(j->sum));
+        for (u32 s = 0; s < j->nseg; s++) {
+            const DlSegment* sg = &j->segs[s];
+            j->out_count[s] = 0;
+            if (!j->seg_nv[s]) continue;
+            GxLodStats st;
+            u32 n = gx_lod_simplify(&j->pos[j->seg_pos[s] * 3], &j->key[j->seg_pos[s]], j->seg_nv[s], &j->in[sg->istart],
+                                    sg->icount, &j->out[sg->istart], j->ratio, j->err, &st);
+            j->seg_tried++;
+            j->seg_reduced += n != 0;
+            j->sum.tris_in += st.tris_in;
+            j->sum.tris_out += st.tris_out;
+            j->sum.groups += st.groups;
+            j->sum.locked += st.locked;
+            j->sum.collapses += st.collapses;
+            j->sum.rejected += st.rejected;
+            j->tris_in += sg->icount / 3;
+            j->tris_out += (n ? n : sg->icount) / 3;
+            if (n && n < 65536) j->out_count[s] = (u16)n;
+        }
+        j->ticks = svcGetSystemTick() - t0;
+        __dmb();
+        j->state = 2;
+    }
+}
+
+// Can this entry get a LOD? Static vertices drawn from the entry itself
+static bool lod_eligible(const DlEntry* e) {
+    if (!e->valid || e->dynamic || e->gather || !e->mem || (!e->verts && !e->pverts) || !e->seg_count) return false;
+    for (u32 s = 0; s < e->seg_count; s++)
+        if (e->segs[s].icount >= LOD_MIN_TRIS * 3) return true;
+    return false;
+}
+
+// Play path: the LOD indices for segment `s` if this draw is far enough
+static const u16* lod_pick(DlEntry* e, u32 s) {
+    if (s_lod_dist <= 0 || e->bs_mtx > 27) return NULL;
+    float w = g_gx_draw_w;
+    if (e->lod_state == LOD_READY) {
+        // Hysteresis: in at the distance, out at 90% of it
+        e->lod_far = e->lod_far ? w > (float)s_lod_dist * 0.9f : w > (float)s_lod_dist;
+        return e->lod_far && e->lod_icount[s] ? &e->lod_idx[e->segs[s].istart] : NULL;
+    }
+    if (e->lod_state == LOD_NONE && w > (float)s_lod_dist * 0.75f && s_lod_qn < LOD_QUEUE && lod_eligible(e)) {
+        e->lod_state = LOD_QUEUED;
+        if (++s_lod_next_id == 0) s_lod_next_id = 1;
+        e->lod_id = s_lod_next_id;
+        s_lod_queue[s_lod_qn] = e;
+        s_lod_queue_id[s_lod_qn++] = e->lod_id;
+    }
+    return NULL;
+}
+
+// The entry with this job id (the table rehash moves entries)
+static DlEntry* lod_find(DlEntry* hint, u32 id) {
+    if (hint && hint->lod_id == id) return hint;
+    for (int i = 0; i < DLCACHE_SLOTS; i++)
+        if (s_entries[i].lod_id == id) return &s_entries[i];
+    return NULL;
+}
+
+static bool lod_prepare(LodJob* j, DlEntry* e) {
+    u32 total = 0, nv_all = 0;
+    for (u32 s = 0; s < e->seg_count; s++) {
+        const DlSegment* sg = &e->segs[s];
+        if (sg->istart + sg->icount > total) total = sg->istart + sg->icount;
+    }
+    if (!total) return false;
+    j->nseg = e->seg_count;
+    j->total_idx = total;
+    j->segs = malloc(e->seg_count * sizeof(DlSegment));
+    j->seg_pos = malloc(e->seg_count * sizeof(u32));
+    j->seg_nv = malloc(e->seg_count * sizeof(u32));
+    j->out_count = malloc(e->seg_count * sizeof(u16));
+    j->in = malloc(total * sizeof(u16));
+    j->out = malloc(total * sizeof(u16));
+    if (!j->segs || !j->seg_pos || !j->seg_nv || !j->out_count || !j->in || !j->out) return false;
+    memcpy(j->segs, e->segs, e->seg_count * sizeof(DlSegment));
+    memcpy(j->in, e->indices, total * sizeof(u16));
+    memcpy(j->out, e->indices, total * sizeof(u16));
+    // Vertex counts: highest index + 1; segments whose vertices use more than
+    // one position matrix are left alone (their positions are in different spaces)
+    j->seg_small = j->seg_mtx = 0;
+    for (u32 s = 0; s < e->seg_count; s++) {
+        const DlSegment* sg = &e->segs[s];
+        u32 nv = 0;
+        for (u32 i = 0; i < sg->icount; i++)
+            if (e->indices[sg->istart + i] + 1u > nv) nv = e->indices[sg->istart + i] + 1u;
+        bool ok = sg->icount >= LOD_MIN_TRIS * 3 && nv >= 3 && sg->vstart + nv <= e->vcount;
+        for (u32 v = 0; ok && v < nv; v++) {
+            u8 m = e->pverts ? e->pverts[sg->vstart + v].idx[0] : e->verts[sg->vstart + v].idx[0];
+            if (m != e->bs_mtx) ok = false;
+        }
+        if (sg->icount < LOD_MIN_TRIS * 3) j->seg_small++;
+        else if (!ok) j->seg_mtx++;
+        j->seg_pos[s] = nv_all;
+        j->seg_nv[s] = ok ? nv : 0;
+        if (ok) nv_all += nv;
+    }
+    if (!nv_all) return false;
+    j->pos = malloc(nv_all * 3 * sizeof(float));
+    j->key = malloc(nv_all * sizeof(uint64_t));
+    if (!j->pos || !j->key) return false;
+    for (u32 s = 0; s < e->seg_count; s++) {
+        float* p = &j->pos[j->seg_pos[s] * 3];
+        uint64_t* kk = &j->key[j->seg_pos[s]];
+        for (u32 v = 0; v < j->seg_nv[s]; v++, p += 3) {
+            u32 k = e->segs[s].vstart + v;
+            // FNV-1a over the attributes that make a seam: texture coordinates
+            // and matrix index always, colour and normal unless S3D_LOD_KEY
+            // leaves them out (1: no normal, 2: no normal, no colour)
+            uint64_t h = 0xcbf29ce484222325ULL;
+#define LOD_HASH(field) do { const u8* b_ = (const u8*)&(field); \
+            for (u32 i_ = 0; i_ < sizeof(field); i_++) h = (h ^ b_[i_]) * 0x100000001b3ULL; } while (0)
+            if (e->pverts) {
+                const GxPackedVertex* pv = &e->pverts[k];
+                LOD_HASH(pv->idx); LOD_HASH(pv->tc);
+                if (s_lod_key < 2) LOD_HASH(pv->color);
+                if (s_lod_key < 1) { LOD_HASH(pv->nrm[0]); LOD_HASH(pv->nrm[1]); LOD_HASH(pv->nrm[2]); }
+            } else {
+                const GxOutVertex* ov = &e->verts[k];
+                LOD_HASH(ov->idx); LOD_HASH(ov->tc);
+                if (s_lod_key < 2) LOD_HASH(ov->color);
+                if (s_lod_key < 1) { LOD_HASH(ov->nrm[0]); LOD_HASH(ov->nrm[1]); LOD_HASH(ov->nrm[2]); }
+            }
+#undef LOD_HASH
+            kk[v] = h;
+            if (e->pverts) {
+                p[0] = e->pverts[k].pos[0]; p[1] = e->pverts[k].pos[1]; p[2] = e->pverts[k].pos[2];
+            } else {
+                p[0] = e->verts[k].pos[0]; p[1] = e->verts[k].pos[1]; p[2] = e->verts[k].pos[2];
+            }
+        }
+    }
+    j->ratio = (float)s_lod_pct / 100.0f;
+    j->err = (float)s_lod_err / 1000.0f;
+    return true;
+}
+
+static void lod_install(LodJob* j) {
+    static int logged;
+    if (logged < 30) {
+        logged++;
+        LOG_INFO("dl", "lod job: %lu segs (%lu small, %lu mixed matrix, %lu tried, %lu reduced) | tris %lu -> %lu, "
+                       "%lu groups, %lu locked, %lu collapses, %lu rejected, %lu us",
+                 (unsigned long)j->nseg, (unsigned long)j->seg_small, (unsigned long)j->seg_mtx,
+                 (unsigned long)j->seg_tried, (unsigned long)j->seg_reduced, (unsigned long)j->sum.tris_in,
+                 (unsigned long)j->sum.tris_out, (unsigned long)j->sum.groups, (unsigned long)j->sum.locked,
+                 (unsigned long)j->sum.collapses, (unsigned long)j->sum.rejected,
+                 (unsigned long)(j->ticks / (SYSCLOCK_ARM11 / 1000000)));
+    }
+    DlEntry* e = lod_find(j->e, j->id);
+    if (!e || e->lod_state != LOD_QUEUED) {
+        s_lod_dropped++;
+        return;
+    }
+    e->lod_id = 0;
+    u32 any = 0;
+    for (u32 s = 0; s < j->nseg; s++) any |= j->out_count[s];
+    if (!any || j->nseg != e->seg_count) {
+        e->lod_state = LOD_NO;
+        s_lod_none++;
+        return;
+    }
+    u32 bytes = (j->total_idx * sizeof(u16) + 15) & ~15u;
+    make_room(bytes);
+    u16* mem = linearAlloc(bytes);
+    u16* counts = malloc(j->nseg * sizeof(u16));
+    if (!mem || !counts) {
+        if (mem) linearFree(mem);
+        free(counts);
+        e->lod_state = LOD_NONE;  // Try again later
+        return;
+    }
+    memcpy(mem, j->out, j->total_idx * sizeof(u16));
+    GSPGPU_FlushDataCache(mem, bytes);
+    memcpy(counts, j->out_count, j->nseg * sizeof(u16));
+    e->lod_idx = mem;
+    e->lod_icount = counts;
+    e->lod_bytes = bytes;
+    s_cache_bytes += bytes;
+    e->lod_state = LOD_READY;
+    s_lod_built++;
+    PROF_COUNT("dl.lod_built", 1);
+    PROF_COUNT("dl.lod_built_tris_in", j->tris_in);
+    PROF_COUNT("dl.lod_built_tris_out", j->tris_out);
+    PROF_COUNT("dl.lod_build_us", (u32)(j->ticks / (SYSCLOCK_ARM11 / 1000000)));
+}
+
+// Render thread, once per frame: install a finished job, start the next one
+static void lod_frame(void) {
+    CFG_LIVE(s_lod_dist, cfg_int("S3D_LOD_DIST", 0));
+    CFG_LIVE(s_lod_pct, cfg_int("S3D_LOD_PCT", 50));
+    CFG_LIVE(s_lod_err, cfg_int("S3D_LOD_ERR_X1000", 20));
+    CFG_LIVE(s_lod_key, cfg_int("S3D_LOD_KEY", 0));
+    LodJob* j = &s_lod_job;
+    static u32 log_frame, job_frames;
+    if (j->state == 1) job_frames++;
+    if (s_lod_dist > 0 && gx_render_frame_number() - log_frame >= 120) {
+        log_frame = gx_render_frame_number();
+        u32 ready = 0;
+        for (int i = 0; i < DLCACHE_SLOTS; i++) ready += s_entries[i].lod_state == LOD_READY;
+        LOG_INFO("dl", "lod: %lu ready, built %lu, not worth %lu, dropped %lu, queued %lu, job %lu (%lu frames running)",
+                 (unsigned long)ready, (unsigned long)s_lod_built, (unsigned long)s_lod_none,
+                 (unsigned long)s_lod_dropped, (unsigned long)s_lod_qn, (unsigned long)j->state,
+                 (unsigned long)job_frames);
+    }
+    if (j->state == 2) {
+        job_frames = 0;
+        __dmb();
+        lod_install(j);
+        lod_job_free(j);
+        j->state = 0;
+    }
+    // A changed percentage or error limit rebuilds everything (not while a
+    // job runs: its result would carry the old settings)
+    static int built_pct = -1, built_err = -1, built_key = -1;
+    if (j->state == 0 && (built_pct != s_lod_pct || built_err != s_lod_err || built_key != s_lod_key)) {
+        if (built_pct >= 0)
+            for (int i = 0; i < DLCACHE_SLOTS; i++) lod_drop(&s_entries[i]);
+        s_lod_qn = 0;
+        built_pct = s_lod_pct;
+        built_err = s_lod_err;
+        built_key = s_lod_key;
+    }
+    if (j->state != 0 || !s_lod_qn || s_lod_dist <= 0) return;
+    if (!s_lod_thread) {
+        LightEvent_Init(&s_lod_event, RESET_ONESHOT);
+        s_lod_thread = threadCreate(lod_thread_main, NULL, 16 * 1024, 0x3F, 2, true);
+        if (!s_lod_thread) {
+            LOG_WARN("dl", "LOD thread not created: distance LOD off");
+            s_lod_dist = 0;
+            return;
+        }
+        LOG_INFO("dl", "LOD thread on core 2 (priority 0x3F)");
+    }
+    while (s_lod_qn) {
+        u32 k = --s_lod_qn;
+        DlEntry* e = lod_find(s_lod_queue[k], s_lod_queue_id[k]);
+        if (!e || e->lod_state != LOD_QUEUED) continue;
+        if (!lod_eligible(e) || !lod_prepare(j, e)) {
+            lod_job_free(j);
+            e->lod_state = LOD_NO;
+            e->lod_id = 0;
+            continue;
+        }
+        j->id = e->lod_id;
+        j->e = e;
+        __dmb();
+        j->state = 1;
+        LightEvent_Signal(&s_lod_event);
+        return;
+    }
+}
+
 static bool play_entry(const DlEntry* e) {
     GxDynVertex* dyn = NULL;
     GxDyn16Vertex* dyn16 = NULL;
@@ -1412,7 +1819,19 @@ static bool play_entry(const DlEntry* e) {
             if (!seg->icount) continue;
             GX_PROF_ZONE("gx.dl.segment");
             if (e->bs_mtx <= 27) g_gx_draw_w = near_w(e, (const float(*)[4])g_gx.xf_mtx[e->bs_mtx]);
-            if (dyn16) {
+            if (s_lod_dist > 0 && g_gx_draw_w > (float)s_lod_dist) PROF_COUNT("dl.far_tris", seg->icount / 3);
+            const u16* lod = !dyn16 && !dyn ? lod_pick((DlEntry*)e, op->offset) : NULL;
+            if (lod) {
+                u32 n = e->lod_icount[op->offset];
+                PROF_COUNT("dl.lod_draws", 1);
+                PROF_COUNT("dl.lod_saved_tris", (seg->icount - n) / 3);
+                // The LOD indices are not in the VRAM mirror: everything from FCRAM
+                if (e->pverts)
+                    gx_render_draw_cached_packed(e, &e->pverts[seg->vstart], lod, n, e->pack_pos_scale,
+                                                 e->pack_tc_scale, 0);
+                else
+                    gx_render_draw_cached(e, &e->verts[seg->vstart], lod, n, 0);
+            } else if (dyn16) {
                 gx_render_draw_cached_dynamic16(&e->verts[seg->vstart], &dyn16[seg->vstart],
                                                 &e->indices[seg->istart], seg->icount, e->gather16_scale, gd);
             } else if (dyn) {
@@ -1765,9 +2184,15 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
     CFG_LIVE(trust_on, cfg_int("S3D_DL_TRUST", 1));
     if (trust_on && same_key && e->valid && !e->dynamic && e->nbytes == nbytes &&
         (s32)(frame - e->trust_until) < 0) {
-        trusted = true;
-        PROF_COUNT("dl.trusted", 1);
-    } else {
+        if (e->trust_gen == entry_gen(e, list)) {
+            trusted = true;
+            PROF_COUNT("dl.trusted", 1);
+        } else {
+            e->trust_until = frame;  // Memory under it was freed: validate now
+            PROF_COUNT("dl.trust_revoked", 1);
+        }
+    }
+    if (!trusted) {
         list_hash = pre ? pre[0] : hash_bytes_sampled(list, nbytes, 32);
         GX_PROF_ZONE("gx.dl.validate");
         hit = same_key && e->valid && e->nbytes == nbytes && e->list_hash == list_hash && arrays_unchanged(e, pre, pre_mask);
@@ -1777,7 +2202,10 @@ void GXCallDisplayList(const void* list, u32 nbytes) {
     if (trusted) hit = true;
     if (hit) {
         e->last_used = frame;
-        if (!trusted) e->trust_until = frame + 512;  // The re-check renews it
+        if (!trusted) {
+            e->trust_until = frame + 512;  // The re-check renews it
+            e->trust_gen = entry_gen(e, list);
+        }
         PROF_COUNT("dl.hits", 1);
         if (dlb_try(e)) {
             dlcp_add(2, svcGetSystemTick() - t3);
@@ -1934,7 +2362,7 @@ static void maintain_table(u32 frame) {
             DlEntry* e = &s_entries[(start + i) % DLCACHE_SLOTS];
             if (!e->list) {
                 *e = tmp[k];
-                break;
+                        break;
             }
         }
     }
@@ -1971,6 +2399,12 @@ void gx_dlcache_get_stats(GxDlStats* out) {
 void gx_dlcache_frame_stats(void) {
     PROF_COUNT("dl.cache_kb", s_cache_bytes / 1024);
     PROF_COUNT("dl.heap_kb", s_heap_bytes / 1024);
+    {
+        static u32 frees_seen;  // Game heap frees since the last render frame (page generations)
+        u32 n = s_heap_frees;
+        PROF_COUNT("dl.heap_frees", n - frees_seen);
+        frees_seen = n;
+    }
     if (s_dyn_pool_reset_pending) {
         // Pool buffers drawn directly (play_entry's fallback) may still be in
         // use by the previous frame's GPU work when pipelined
@@ -1985,6 +2419,7 @@ void gx_dlcache_frame_stats(void) {
                  (unsigned long)s_last_pool_reset);
         PROF_COUNT("dl.dyn_pool_reset", 1);
     }
+    lod_frame();
     u32 frame = gx_render_frame_number();
     if (frame % DL_MAINT_FRAMES == 0) maintain_table(frame);
 }

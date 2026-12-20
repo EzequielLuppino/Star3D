@@ -760,11 +760,13 @@ static void gpu_pipeline_update(void) {
 // (stereo, offscreen passes) agree with the frame the render thread opens
 float gx_frame_slider(void) {
     if (!right_target) return 0.0f;
-    // S3D_STEREO_FORCE=1: render stereo regardless of the physical slider
-    // (console A/B tests; the slider stays where it is)
-    static int force = -1;
-    if (force < 0) force = cfg_int("S3D_STEREO_FORCE", 0);
-    if (force) return 1.0f;
+    // S3D_STEREO_FORCE=1: render stereo regardless of the physical slider,
+    // 2: render 2D regardless of it (console A/B tests, live: bench can cycle
+    // it; the slider stays where it is)
+    static int force;
+    CFG_LIVE(force, cfg_int("S3D_STEREO_FORCE", 0));
+    if (force == 1) return 1.0f;
+    if (force == 2) return 0.0f;
     return osGet3DSliderState();
 }
 

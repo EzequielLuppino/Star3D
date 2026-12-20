@@ -72,12 +72,15 @@ BASE_CFLAGS := $(ARCH) -mword-relocations -ffunction-sections -fdata-sections \
 # the loop exit, so every map/model collision triangle was dropped from
 # edge-checked queries and the player fell through floors (Krystal on the
 # galleon). -w hides the warning, and GCC does not warn for every case anyway.
+# Optimization level for foxhollow code (overrides -O2 from BASE_CFLAGS).
+# Defined before FOX_CFLAGS: that is a := (immediate) assignment, and with the
+# ?= after it, as it was until 2026-12-20, FOX_OPT was still empty there and
+# the game code built at -O2 although this said -O3 (perf loop round 2,
+# MULTICORE_PLAN.md). Kept at -O2 until -O3 has been played through.
+FOX_OPT ?= -O2
 FOX_CFLAGS := $(BASE_CFLAGS) -w -fno-aggressive-loop-optimizations \
               -Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration \
               -Wno-error=int-conversion -Wno-error=return-mismatch $(FOX_OPT)
-
-# Optimization level for foxhollow code (overrides -O2 from BASE_CFLAGS)
-FOX_OPT ?= -O3
 
 # Game code additionally gets foxhollow_compat.h force-included, exactly like
 # foxhollow's CMake does for its game library only. (It renames GXSetCullMode
@@ -85,7 +88,9 @@ FOX_OPT ?= -O3
 FOX_GAME_CFLAGS := $(FOX_CFLAGS) -include $(FOX)/port/include/foxhollow_compat.h
 
 # Our own code: full warnings
-PORT_CFLAGS := $(BASE_CFLAGS) -Wall -Wno-unused-function -I. -Ios -Igx -Iport -I$(BUILD_DIR)
+# Optimization level for our own code (port/, gx/, os/), overrides BASE_CFLAGS' -O2
+PORT_OPT ?=
+PORT_CFLAGS := $(BASE_CFLAGS) $(PORT_OPT) -Wall -Wno-unused-function -I. -Ios -Igx -Iport -I$(BUILD_DIR)
 # Compiled-in game data version (main.c compares it with the data's
 # data_info.txt and warns when the SD gamedata is older, RELEASING.md)
 PORT_CFLAGS += -DS3D_DATA_VERSION=$(DATA_VERSION)

@@ -124,6 +124,7 @@ static bool s_fog_frag = true;    // S3D_FOG_FRAG (perspective fog through fragm
 static bool s_frag_light = true;   // S3D_FRAG_LIGHT (channel 1 specular through fragment lighting)
 static bool s_frag_spec;          // Current TEV program reads channel 1 color from the secondary color
 static bool s_vsh_lit, s_vsh_warp;
+static bool s_dbg_fragnq;  // S3D_DBG_NOLIGHT=2: a lit draw outputs the fragment lighting normal instead
 static int s_light_count;  // Lights the vertex shader evaluates (0 when lighting is off)
 // Leaner vertex shaders (MULTICORE_PLAN.md): per texture slot, the affine
 // fast path (bool tcaff) and whether the slot is sampled; unused slots 1 and
@@ -625,7 +626,7 @@ static u32 s_vidx_slot[TC_KINDS], s_vidx_used, s_vidx_skip[GX_PICA_TEX_UNITS];
 // Vertex shader variant (GX_VSH_*) the current state draws with
 static int state_vsh(void) {
     return s_ws_proj                  ? GX_VSH_WATER
-           : s_vsh_lit || s_frag_spec ? GX_VSH_LIT
+           : s_vsh_lit || s_frag_spec || s_dbg_fragnq ? GX_VSH_LIT
            : s_vsh_warp               ? GX_VSH_WARP
                                       : GX_VSH_UNLIT;
 }
@@ -723,13 +724,32 @@ static void draw_eyes(u32 count, const void* indices) {
     static int far2 = -1;
     CFG_LIVE(far2, cfg_int("S3D_DBG_FAR2", 0));
     bool one_eye = far2 > 0 && s_eye_stereo[0][0] != 0.0f && g_gx_draw_w > (float)far2;
+    // S3D_DBG_FARHALF=<view distance> (testing, live): cached draws wholly beyond it
+    // draw only the first half of their triangles in both eyes (holes in the
+    // picture): prices a half-detail level for distant geometry (perf loop round 3)
+    static int farhalf;
+    CFG_LIVE(farhalf, cfg_int("S3D_DBG_FARHALF", 0));
+    if (farhalf > 0 && g_gx_draw_w > (float)farhalf && count >= 6) {
+        count = (count / 6) * 3;
+        PROF_COUNT("gx.dbg_farhalf_draws", 1);
+    }
     for (int e = 0; e < (one_eye ? 1 : 2); e++) {
         int y = s_eye_y[e];
         C3D_SetViewport(0, y, 240, 400);
         if (!s_raw_draw) {
             if (nofill > 0) C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, y, 8, y + 8);
             else C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0], s_scissor[1] + y, s_scissor[2], s_scissor[3] + y);
-            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[e]);
+            // Both eyes usually share one projection (perspective: the
+            // parallax comes from the stereo uniform), so the second upload
+            // and most first ones repeat what citro3d's uniform shadow already
+            // holds (uploaded, or pending as dirty): skip those
+            // (S3D_EYE_PROJ_SKIP, live; perf loop round 6)
+            static int proj_skip = 1;
+            CFG_LIVE(proj_skip, cfg_int("S3D_EYE_PROJ_SKIP", 1));
+            if (proj_skip && !memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], s_eye_proj[e].r, sizeof(C3D_Mtx)))
+                PROF_COUNT("gx.eye_proj_skipped", 1);
+            else
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[e]);
             C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[e][0], s_eye_stereo[e][1],
                           s_eye_stereo[e][2], s_eye_stereo[e][3]);
         }
@@ -1324,6 +1344,12 @@ static void bind_vbufs(const void* a, u32 stride_a, int count_a, u64 perm_a, con
 // Largest offset the colour encodes, in PICA texture units
 #define WATER_OFS_RANGE 0.2f
 static int s_wt_max = -1, s_wt_step = -1, s_wt_wave = -1, s_wt_uv = -1, s_wt_ripple = -1, s_wt_pct = -1;
+// S3D_WATER_TESS_DIST (live): beyond this view distance (the draw's nearest
+// point, g_gx_draw_w) the tessellation level is capped at S3D_WATER_TESS *
+// dist / distance, so far water costs less. 0 = off; default 50 (no visible
+// change at the pond, user check 2026-12-20). Perf loop round 3: the
+// hub pond's tessellation (level 8 -> 1) was worth ~5.4 ms of frame in 3D.
+static int s_wt_dist = -1;
 static u32 s_wt_frame, s_wt_tris;
 static bool s_wt_waves;  // texwarp holds the water decode constants (restore after the draw)
 
@@ -1424,6 +1450,7 @@ static bool water_warp_draw(void) {
         s_wt_uv = cfg_int("S3D_WATER_TESS_UV", 12);
         s_wt_ripple = cfg_bool("S3D_WATER_RIPPLE", true) ? 1 : 0;
         s_wt_pct = cfg_int("S3D_WATER_RIPPLE_PCT", 100);
+        s_wt_dist = cfg_int("S3D_WATER_TESS_DIST", 50);
     }
     if (!s_ws_on || !s_ws_proj) return false;
     return s_map.unit_warp[0] > 0.0f || s_map.unit_warp[s_ws.refr_unit] > 0.0f;
@@ -1718,6 +1745,13 @@ static bool water_tessellate(bool packed, const void* owner, const void** verts,
     if (ru >= 0 && s_wt_uv > 0) {
         int nuv = (int)ceilf(sqrtf(max_uv2) * (float)s_wt_uv);
         if (nuv > want) want = nuv;
+    }
+    if (s_wt_dist > 0 && g_gx_draw_w > (float)s_wt_dist) {
+        int cap = (int)ceilf((float)(s_wt_max > 0 ? s_wt_max : 1) * (float)s_wt_dist / g_gx_draw_w);
+        if (cap < want) {
+            want = cap;
+            PROF_COUNT("gx.water_tess_dist_capped", 1);
+        }
     }
     int n = water_tess_level(tris, want);
     u32 vper = (u32)((n + 1) * (n + 2) / 2), tper = (u32)(n * n);
@@ -2859,7 +2893,7 @@ static void apply_light_env(bool lights_changed) {
     }
     if (s_fog_env_ready) C3D_LightEnable(&s_fog_light, s_fog_lit);
     C3D_LightEnvBind(s_fog_lit || s_frag_spec ? &s_fog_env : NULL);
-    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_fraglit, s_frag_spec);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_fraglit, s_frag_spec || s_dbg_fragnq);
     C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_nrmout, false);
 }
 
@@ -3580,6 +3614,15 @@ static void upload_lighting(void) {
     const GxChannel* ac = &g_gx.chan[2 + n];
     bool active = g_gx.num_chans > n &&
                   (cc->enable || ac->enable || cc->mat_src == GX_SRC_REG || ac->mat_src == GX_SRC_REG);
+    // S3D_DBG_NOLIGHT=1 (testing, live): no vertex lighting at all, lit draws
+    // take the unlit shader. Wrong picture; prices the ceiling of moving the
+    // lighting off the vertex shader (perf loop round 1, MULTICORE_PLAN.md)
+    static int dbg_nolight;
+    CFG_LIVE(dbg_nolight, cfg_int("S3D_DBG_NOLIGHT", 0));
+    // =2: the same, but the draw keeps the lit shader and outputs the normal
+    // quaternion for fragment lighting (the vertex side of per-pixel lighting)
+    s_dbg_fragnq = dbg_nolight == 2 && active;
+    if (dbg_nolight) active = false;
     C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_lighting, active);
     s_vsh_lit = active;
     s_light_count = 0;

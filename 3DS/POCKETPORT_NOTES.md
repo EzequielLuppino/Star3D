@@ -1,6 +1,7 @@
 # PocketPort Anything — field notes for Star 3D
 
-Source: https://github.com/Alexispher/pocketport-anything (Alexispher, MIT). Read 2026-12-18.
+Source: https://github.com/Alexispher/pocketport-anything (Alexispher, MIT). Read 2026-12-18;
+re-read 2026-12-20 at v0.6.0 (commit 3c76ef9), see section 6.
 PPA is an AI-assisted framework for adapting games to Nintendo 3DS: investigation, route
 planning, scoped translation, asset pipelines, performance tooling, and evidence-gated
 validation. We are not running their CLI; what matters here is the methodology and the
@@ -158,3 +159,83 @@ reasonable checklist for the dlcache leak.
    payloads) before spending hardware time on it.
 5. Bench discipline: when we add multi-spot or traversal benches, report p95/p99/worst
    alongside the mean, and log visible-but-not-resident if any streaming lands.
+
+## 6. v0.6.0 update (re-read 2026-12-20, commit 3c76ef9)
+
+v0.6.0 ("Native Function Pipeline", 2026-12-19) adds runtime and graphics helpers plus
+ARM64/x86-64/MIPS function lifters. Its own status is still `UNVERIFIED_ON_HW`: the
+fixtures run in Azahar and CI, never on a console. We stay ahead on hardware evidence, so
+the value is again in contracts, not code.
+
+### 6.1 Worth using
+
+- **Generational slot pools (runtime/core/pp_arena.c).** A handle is {index, generation};
+  `get` on a stale handle returns NULL, release bumps nothing until the next acquire, and
+  acquire scans free slots round-robin from a cursor. This is the concrete shape for the
+  bug 6 fix (dlcache 1024/1024 pinned, SOAK_PLAN.md): give each cache slot a generation,
+  bump it on eviction and on map change, and a stale lookup becomes a miss instead of a
+  pin. Arena mark/rewind is generation-checked the same way.
+- **Scene gate (runtime/core/pp_scene_gate.c, docs/SCENE_INTEGRITY.md).** One bit per
+  required resource group (collision, world, events...), completions carry the epoch they
+  were queued under, stale completions are ignored, a failed group blocks commit until a
+  new generation, and commit happens only at a frame boundary once the old consumers are
+  fenced. No allocation, I/O or locking of its own. Only relevant if we ever stream map
+  cells or load asynchronously; then: collision first, cosmetics deferred, never publish
+  staged data before commit.
+- **Pack audit.** The engine owns a contract (required asset IDs, format, version, magic);
+  the packer writes a manifest (size + sha256 per asset) after conversion; mismatch is an
+  on-screen actionable error, not a log line. Our gamedata check (main.c, DATA_VERSION)
+  only logs "game data is OLDER than this build" with LOG_ERROR. A player with stale
+  gamedata never sees it: a candidate for a visible boot-time message.
+- **Event-trace comparison (`scene-compare`).** Ordered event traces (audio actually
+  started, door unlocked, animation finished) from a reference and a candidate run with the
+  same inputs; flags missing / extra / mistimed / reordered / changed events. An idea for
+  catching missing-cue regressions against Dolphin; host tooling only.
+- **Telemetry ring (runtime/core/pp_telemetry.c).** Fixed caller-owned ring with a
+  presence mask: a missing metric exports blank, never 0. C3D_FrameSync waits are `wait`,
+  not GPU time; GPU time only from C3D_GetDrawingTime aligned to its frame; never insert a
+  sync just to measure. Matches our bench discipline; the blank-not-zero rule is the import.
+
+### 6.2 Already covered by us (do not re-adopt)
+
+- **Core 1 worker (runtime/3ds/pp_worker.c).** One joinable job, requests 1-30% via
+  APT_SetAppCpuTimeLimit and restores the previous limit on join. Unmeasured. We measured
+  that any share slows GSP/DSP/FS on core 1 (hub 57.3 / 60.0 / 74.0 ms at 0 / 30 / 80%,
+  MULTICORE_PLAN.md), so S3D_CORE1 is off by default (port/worker.c). The one idea to keep:
+  hold the quota only while a job is in flight, restore it when idle.
+- **Mesh LOD (scripts/meshopt_ppmg.cpp, meshoptimizer v0.25).** Attribute-aware, locks
+  borders and attribute seams, keeps original collision. tools/native/meshsimp.c already
+  locks seams and open edges and reduces an asset's lists together.
+- **Ordered material batching, linear vertex pool, RGBA8 Morton packing, pow2 8..1024
+  textures.** Basic; we have all of it (gx_dlcache, gx_tex).
+- **ISA lifters.** Irrelevant to a source port.
+
+### 6.3 Shortlist additions
+
+6. Bug 6: implement slot generations in the dlcache (6.1), bump on map change.
+7. Show a stale-gamedata warning on screen, not just in the log.
+8. If Core 1 is ever re-enabled for jobs: grant the quota per job, restore when idle.
+
+### 6.4 Implementation status (2026-12-20, build 51C2AB2B)
+
+- **Done: heap page generations for the dlcache trust check (6.1, shortlist 6).** The
+  dlcache already evicts LRU slots (SOAK_PLAN P1), so the generation idea went where the
+  remaining stale-key risk is: S3D_DL_TRUST skips the list/array content hashes for up to
+  512 frames, so a list freed and reallocated at the same address could replay old
+  geometry. mmFree (patches/main/mm.c.sed) now calls gx_dl_heap_freed, which bumps a
+  generation per 4 KB page (8192-entry table); a trusted entry keeps trust only while the
+  start pages of its list and arrays are unchanged. New counters: `dl.heap_frees`,
+  `dl.trust_revoked`. Console run: frees only during loads (11, 49, 389 at the
+  attract -> water spot change, 0 in steady play), `dl.trusted` unchanged (~192/frame
+  attract, ~408/frame water spot), no revocation in that transition. So no cost
+  measured; the protection itself has not fired yet.
+- **Done: on-screen gamedata notice (6.1, shortlist 7).** main.c data_notice: missing
+  data is fatal (START exits), data older than S3D_DATA_VERSION offers A = play anyway /
+  START = exit. Uses the libctru console on the bottom screen before gx_init, then restores
+  BGR8 double buffering and the stdout/stderr devoptabs. Verified on the console
+  2026-12-20 (test build with DATA_VERSION=2): the notice shows, A starts the game and the
+  bottom-screen HUD is fine afterwards.
+- **Not done, on purpose:** scene gate (we have no async map streaming to gate),
+  scene-compare (needs an event tracer on the Dolphin side too: its own project), telemetry
+  ring (our bench and prof counters already take GPU time from C3D_GetDrawingTime; the
+  blank-not-zero rule is a reporting habit, not code).

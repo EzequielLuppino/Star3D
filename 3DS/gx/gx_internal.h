@@ -588,6 +588,7 @@ void gx_dlcache_init(void);
 // Display list cache hashes of game memory, also computed by the GX recorder
 // on the game thread (gx_rec.c, gx_dl_call_hashed). Pure functions
 u32 gx_dl_list_hash(const void* list, u32 nbytes);
+void gx_dl_heap_freed(const void* p, u32 size);  // mmFree: bump the heap page generations (trust check)
 u32 gx_dl_array_hash(const void* data, u32 size);                 // Content only
 u32 gx_dl_array_key(u32 content_hash, const void* data, u32 size);  // Content + where
 void gx_dlcache_deinit(void);
