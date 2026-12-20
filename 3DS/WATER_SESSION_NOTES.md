@@ -27,17 +27,18 @@ it could not be power-cycled.
 
 **Likely cause (not confirmed - no log, both servers down):** each `set` bumps
 the config generation, which invalidates the water-tessellation cache (the grid
-regenerates) and a `S3D_WATER_REFL_BLUR` change reallocates the screen copy's mip
-chain (`gx_copy.c` GXCopyTex: `e->mip_levels != levels` -> `free_later` +
-`alloc_tex`). Ten rapid changes pile regeneration + transfer-engine work onto a
-few seconds. **Individual** preset fires were each verified rendering on hardware
-earlier (v1 baseline, v5 no-blur, v8 mirror-60), so this is an artificial stress,
-not a normal-use bug. The presets README now says: fire one at a time, with a
-pause.
+regenerates). The individual knob changes are cheap - the blur knob only re-picks
+which mip level is bound at draw time, it does NOT reallocate the copy (that
+path keys on the game's own blur, not `S3D_WATER_REFL_BLUR`) - so ten rapid
+changes read as churn/stress (repeated ~12k-triangle grid regeneration in a few
+seconds) rather than a specific bug. **Individual** preset fires were each
+verified rendering on hardware earlier (v1 baseline, v5 no-blur, v8 mirror-60),
+so this is an artificial stress, not a normal-use bug. The presets README now
+says: fire one at a time, with a pause.
 
 **Follow-up (not done, needs the console):** confirm the crash is the rapid-fire
-churn and not a real hazard; consider making a live blur change not reallocate
-the copy mid-frame (or queue it), if it reproduces under normal use.
+churn and not a real hazard (e.g. water-tess pool pressure under repeated
+regeneration); the exact cause is unknown because no log could be pulled.
 
 ## A lead on the "tiny bit off" residual (not attempted)
 

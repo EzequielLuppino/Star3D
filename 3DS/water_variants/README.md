@@ -1,10 +1,10 @@
 # Water reflection variants (bug 28 follow-up)
 
-Ten candidate configurations for the hub-pond water reflection, to A/B on the
-console. All ten run on ONE build (`S3D_WATER_FADE_AT` became a runtime uniform
+Eleven candidate configurations for the hub-pond water reflection, to A/B on the
+console. v1-v10 run on ONE build (`S3D_WATER_FADE_AT` became a runtime uniform
 in 4ad7eb0; `S3D_WATER_MIRROR_Y` and `S3D_WATER_REFL_BLUR` were already live),
 so a variant is just a few `set` commands fired through the net server — no
-rebuild, no restart.
+rebuild, no restart. v11 needs the newer build noted below.
 
 ## The three knobs
 
@@ -34,11 +34,14 @@ build, restarts, loads the water spot, releases the freeze and fires v1:
     3DS/water_variants/recover.sh [console-ip]
 
 **Fire ONE variant at a time, with a few seconds between.** Each `set` bumps the
-config generation, which invalidates the water-tessellation cache (it regenerates
-the grid) and a blur change regenerates the copy's mip chain; rapid-fire in a
-loop (10 in 15 s) crashed the console on 2026-12-20 (both net servers went down,
-the 3DS stayed pingable but idle). Individual fires with a pause are fine — they
-were each verified rendering on hardware.
+config generation, which invalidates the water-tessellation cache (the grid
+regenerates); rapid-fire in a loop (10 in 15 s) crashed the console on
+2026-12-20 (both net servers went down, the 3DS stayed pingable but idle). The
+exact cause is unconfirmed (no log - both servers were down); the individual
+knob changes are cheap (the blur knob only re-picks the bound mip level, it does
+not reallocate the copy), so this reads as churn/stress rather than a normal-use
+bug. Individual fires with a pause are fine — v1/v5/v8 were each verified
+rendering on hardware.
 
 ## The variants
 
