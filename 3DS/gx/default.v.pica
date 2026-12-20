@@ -15,6 +15,7 @@
 .fvec texwarp         ; warp waves: xy = half the spatial frequency on object x + y / z + y,
                       ; zw = phases (half-periods / 2 + 0.5)
 .fvec stereo          ; close-up clamp (STEREO_PLAN.md): x = eye*sep, y = -conv, z = -C, w = 0
+.fvec fadeconst       ; water reflection fade threshold (S3D_WATER_FADE_AT); unused here, keeps the layout
 .fvec lightpos[7]     ; view-space light positions; w: in channel 0's color light mask
 .fvec lightdir[7]     ; spot directions; w: in channel 0's alpha light mask
 .fvec lightcol[7]     ; light colors (0-1)

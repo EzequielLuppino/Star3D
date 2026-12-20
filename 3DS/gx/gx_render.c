@@ -154,6 +154,7 @@ static int s_loc_matreg, s_loc_ambreg, s_loc_chansel, s_loc_litsel;
 static int s_loc_lighten, s_loc_lighting, s_loc_texsrc, s_loc_texwarp, s_loc_warpon, s_loc_fraglit, s_loc_nrmout;
 static int s_loc_tcaff;
 static int s_loc_stereo;
+static int s_loc_fadeconst;
 
 // 2x2 rotation for the 3DS's sideways-mounted top screen
 static float s_tilt[2][2];
@@ -227,6 +228,9 @@ static bool s_ws_mirror;
 // horizon, ~60-95 for the hub) lifts the reflection so the scene above the pond
 // (trees, sky) lands on the water instead of the near bank. 0 = auto (horizon).
 static float s_ws_mirror_line = -1.0f;
+// S3D_WATER_FADE_AT / 1000: the reflection fade threshold s/q (water.v.pica's
+// fadeconst.x); 2 = off
+static float s_ws_fade_at = 0.9f;
 static C3D_Tex s_proj_view[2];         // Per eye: unit 0's texture in projection mode
 static C3D_Tex* s_proj_src[2];         // The texture each view shows
 
@@ -242,6 +246,7 @@ bool gx_render_set_shader(shaderInstance_s* vsh) {
         { &s_loc_nrmout, "nrmout" },
         { &s_loc_tcaff, "tcaff" },
         { &s_loc_stereo, "stereo" },
+        { &s_loc_fadeconst, "fadeconst" },
     };
     bool ok = true;
     for (size_t i = 0; i < sizeof(uniforms) / sizeof(uniforms[0]); i++) {
@@ -3770,6 +3775,18 @@ static bool water_proj_ok(void) {
     return !ac->enable && ac->mat_src == GX_SRC_VTX;
 }
 
+// The reflection fade threshold (S3D_WATER_FADE_AT, 1000x) into the water
+// shader's fadeconst uniform. The reflection's copy sample s/q is faded to the
+// water base (alpha 0) once it passes the threshold: 900 (0.9) is the tuned
+// default, 2000 (2.0) is off - no real sample reaches it. Live: a cfg change
+// re-uploads on the next water split prepare or steady frame.
+static void upload_ws_fade(void) {
+    static int fade_at_cfg = -1;
+    CFG_LIVE(fade_at_cfg, cfg_int("S3D_WATER_FADE_AT", 900));
+    s_ws_fade_at = fade_at_cfg / 1000.0f;
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_fadeconst, s_ws_fade_at, 0.0f, 0.0f, 0.0f);
+}
+
 static void water_split_prepare(void) {
     water_split_setup();
     set_ws_proj(s_ws_on && water_proj_ok());
@@ -3793,6 +3810,7 @@ static void water_split_prepare(void) {
     } else {
         s_ws_mirror_line = 120.0f;
     }
+    upload_ws_fade();
     // Bug 28: the reflection coord's vertical sample is mirrored (the u-vector's
     // rows[1] term becomes rows[2] - rows[1]), so the pond samples 240 - y_own
     // instead of its own row. upload_texmtx (which ran before this) composes
@@ -4203,6 +4221,7 @@ const GxUnitMap* gx_render_prepare(void) {
         // it: nothing else runs on such frames, so the flag would otherwise go
         // stale (or, with the fix, pass 1 would sample unmirrored again).
         if (s_ws_on && s_ws_mirror) {
+            upload_ws_fade();
             int c0 = s_map.unit_texcoord[0];
             if (c0 >= 0 && c0 < g_gx.num_texgens) {
                 const GxTexGen* tg = &g_gx.texgen[c0];

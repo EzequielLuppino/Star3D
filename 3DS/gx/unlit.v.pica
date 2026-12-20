@@ -15,6 +15,7 @@
 .fvec posscale        ; x: position scale (fixed-point inputs), y: normal input scale, z: texcoord scale
 .fvec texwarp         ; unused here: keeps the shared register layout (default.v.pica)
 .fvec stereo          ; close-up clamp (STEREO_PLAN.md): x = eye*sep, y = -conv, z = -C, w = 0
+.fvec fadeconst       ; water reflection fade threshold (S3D_WATER_FADE_AT); unused here, keeps the layout
 
 ; Same bool registers as default.v.pica (gx_init.c checks)
 .bool tcaff[3]        ; slot takes the affine path: q = 1, no divide (see default.v.pica)
