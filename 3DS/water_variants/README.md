@@ -28,6 +28,11 @@ screen (or `spot load water` + `freeze 0` first):
 The game runs the `set` lines once (cmd.txt is deleted after reading) and the
 water re-renders with the new values on the next frame.
 
+If the console is down / the game was relaunched, `recover.sh` pushes the current
+build, restarts, loads the water spot, releases the freeze and fires v1:
+
+    3DS/water_variants/recover.sh [console-ip]
+
 **Fire ONE variant at a time, with a few seconds between.** Each `set` bumps the
 config generation, which invalidates the water-tessellation cache (it regenerates
 the grid) and a blur change regenerates the copy's mip chain; rapid-fire in a
