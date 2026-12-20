@@ -37,6 +37,8 @@
 .constf myconst2(0.00006103515625, 2.0, 0.0, 0.0)
 .alias  twos      myconst2.yyyy
 .constf zunit(0.0, 0.0, 1.0, 0.0)
+.constf fadeconst(0.3, 0.0, 0.0, 0.0)
+.alias  fadeat    fadeconst.xxxx
 
 ; Outputs
 .out outpos position
@@ -44,7 +46,6 @@
 .out outtc0 texcoord0
 .out outq   texcoord0w
 .out outview view
-.out outnq normalquat
 
 ; Inputs
 .alias inpos v0
@@ -78,9 +79,11 @@
 	mad r13.x, r3.xxxx, stereo.xxxx, r13.x
 	mov outpos, r13
 
-	; Fog through fragment lighting: view vector (0, 0, eye z), no normal
+	; Fog through fragment lighting: view vector (0, 0, eye z), no normal.
+	; No normalquat output: the water shader turns no normals and feeds no
+	; fragment lighting that reads them, and dropping the write frees the
+	; instruction the reflection fade below needs (the code memory is full).
 	mul outview, zunit, r1.zzzz
-	mov outnq, myconst.xxxy
 
 	; Vertex color 0-255 -> 0-1 (the split's combiners read only its alpha;
 	; gx_render.c uses this shader only when channel 0's alpha is unlit
@@ -121,15 +124,16 @@
 	; here)
 	mul r2.xy, texsrc[0].ww, r10.xy
 	mad r3.xy, r3.zz, r2.xy, r3.xy
-	; Reflection bounds (bug 28): the reflection's copy sample is s/q with q > 0
-	; for every rasterized vertex. Where s/q leaves [0,1] the mirror points off
-	; the screen copy and there is nothing to reflect. The lower edge stays >= the
-	; mirror line's offset (> 0), so only the upper edge (s > q, s/q > 1 - the near
-	; water mirrored above the top of the copy) can leave the range; fade the
-	; reflection out there (alpha -> 0) instead of sampling the wrapped copy into
-	; rainbow noise. (Output registers are write-only on the PICA, so the alpha is
-	; zeroed by a conditional move, never read back.)
-	cmp r3.zzzz, lt, lt, r3.xxxx
+	; Reflection fade (bug 28): the reflection's copy sample is s/q with q > 0
+	; for every rasterized vertex. Near the camera the mirror maps the water to
+	; a compressed strip of the screen copy, so adjacent pixels land far apart and
+	; the reflection turns into rainbow aliasing; past s/q = 1 it leaves the copy
+	; altogether. Fade the reflection out (alpha -> 0, showing the water base)
+	; once s/q reaches fadeat (0.9) instead. s - fadeat*q > 0 is the test; the
+	; mad folds it into one instruction. (Output registers are write-only on the
+	; PICA, so the alpha is zeroed by a conditional move, never read back.)
+	mad r2.x, r3.zzzz, -fadeat, r3.xxxx
+	cmp zeros, lt, lt, r2.xxxx
 	ifc cmp.x
 		mov outclr.w, zeros
 	.end

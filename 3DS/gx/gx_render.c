@@ -3434,13 +3434,22 @@ static void bind_copy(int u, const GxTexObjData* obj, const GxCopyTex* copy) {
     bool lmag = obj->mag_filter != GX_NEAR;
     bool lmin = obj->min_filter != GX_NEAR && obj->min_filter != GX_NEAR_MIP_NEAR;
     C3D_TexSetFilter(ct, lmag ? GPU_LINEAR : GPU_NEAREST, lmin ? GPU_LINEAR : GPU_NEAREST);
-    ct = copy_level(ct, gx_copytex_blur_level(copy, obj->data, false), u, 0);
+    // S3D_WATER_REFL_BLUR: the water reflection samples the screen copy heavily magnified at
+    // grazing angles, where bilinear magnification turns the mirror into rainbow striping.
+    // Sampling a coarser mip (a box blur) softens it. The level is a floor on top of the
+    // game's own blur for this copy; 0 (default) leaves it untouched.
+    int blur = gx_copytex_blur_level(copy, obj->data, false);
+    static int refl_blur = -1;
+    CFG_LIVE(refl_blur, cfg_int("S3D_WATER_REFL_BLUR", 0));
+    if (refl_blur > blur && refl_blur <= copy->mip_levels) blur = refl_blur;
+    if (blur > 0) PROF_COUNT("gx.copytex_blur_applied", 1);
+    ct = copy_level(ct, blur, u, 0);
     bind_unit(u, ct, 0);
     if (copy->has_r && copy->r_frame == copy->last_frame) {
         C3D_Tex* rt = (C3D_Tex*)&copy->tex_r;
         C3D_TexSetWrap(rt, wrap_mode(obj->wrap_t), wrap_mode(obj->wrap_s));
         C3D_TexSetFilter(rt, lmag ? GPU_LINEAR : GPU_NEAREST, lmin ? GPU_LINEAR : GPU_NEAREST);
-        rt = copy_level(rt, gx_copytex_blur_level(copy, obj->data, true), u, 1);
+        rt = copy_level(rt, blur, u, 1);
         s_unit_copy[0][u] = ct;
         s_unit_copy[1][u] = rt;
         s_eye_rebind = true;

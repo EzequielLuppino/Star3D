@@ -5,7 +5,7 @@
 #include <string.h>
 #include "log.h"
 
-#define MAX_SWITCHES 192
+#define MAX_SWITCHES 224
 
 typedef struct {
     const char* name;
