@@ -33,6 +33,12 @@ build, restarts, loads the water spot, releases the freeze and fires v1:
 
     3DS/water_variants/recover.sh [console-ip]
 
+To capture all variants for comparison (one at a time, with a pause between each
+so the config churn does not pile up), `capture_all.sh` loads the spot, fires
+each variant, marks a capture and saves a 2x PNG per variant:
+
+    3DS/water_variants/capture_all.sh [console-ip] [outdir] [pause-secs]
+
 **Fire ONE variant at a time, with a few seconds between.** Each `set` bumps the
 config generation, which invalidates the water-tessellation cache (the grid
 regenerates); rapid-fire in a loop (10 in 15 s) crashed the console on
