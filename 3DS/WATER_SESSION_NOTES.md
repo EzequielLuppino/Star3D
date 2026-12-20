@@ -39,6 +39,25 @@ pause.
 churn and not a real hazard; consider making a live blur change not reallocate
 the copy mid-frame (or queue it), if it reproduces under normal use.
 
+## A lead on the "tiny bit off" residual (not attempted)
+
+The fade zeroes the water vertex's alpha (`outclr.w`) past the threshold. That
+vertex alpha feeds BOTH split passes: pass 1 (reflection) uses it as the blend
+factor, and pass 2 (refraction + konst) reads PRIMARY_COLOR (the vertex colour)
+in its alpha combiner. So a hard alpha-zero fade may suppress the refraction too
+in the faded region, not just the reflection - the water there could go flat /
+lose its base colour rather than just dropping the reflection. With the old
+diagnostic fade at 0.3 that region was most of the near water, which could be
+exactly the "tiny bit off" the user saw.
+
+A better fade would attenuate only the reflection (pass 1) and leave the
+refraction (pass 2) intact. That needs the two passes to weight the fade
+differently - a combiner/shader change (e.g. scale the reflection by the fade in
+pass 1's combiner instead of zeroing the shared vertex alpha, or give pass 2 a
+fade-independent alpha). Not attempted blind: it touches the shared combiner and
+can't be verified on hardware with the console down. Worth trying first tomorrow
+if the preset sweep doesn't find a satisfying fade/blur/mirror combination.
+
 ## State when the session ended
 
 - Console: DOWN (pingable, no servers). Build `72DFCD40` was last running: the
