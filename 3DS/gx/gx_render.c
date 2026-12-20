@@ -3745,6 +3745,19 @@ static void water_split_setup(void) {
         } else {
             C3D_TexEnvFunc(&env[0], C3D_RGB, GPU_ADD);
             C3D_TexEnvFunc(&env[0], C3D_Alpha, GPU_MODULATE);
+            // S3D_WATER_FADE_REFLECT_ONLY: the reflection fade (water.v.pica) zeroes
+            // the water vertex's alpha past the fade threshold, and pass 2's alpha is
+            // PRIMARY_COLOR (that vertex alpha) x konst - so the hard fade suppresses
+            // the refraction too, and the faded near water loses its base colour along
+            // with the reflection. With the knob on, pass 2's alpha is just the konst
+            // alpha (ka), so the refraction stays at full strength where the reflection
+            // is faded. Off (default): the vertex alpha scales both passes, as before.
+            static int fade_refl_only = -1;
+            CFG_LIVE(fade_refl_only, cfg_int("S3D_WATER_FADE_REFLECT_ONLY", 0));
+            if (fade_refl_only) {
+                C3D_TexEnvSrc(&env[0], C3D_Alpha, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+                C3D_TexEnvFunc(&env[0], C3D_Alpha, GPU_REPLACE);
+            }
         }
         if (frag_fog) {
             C3D_TexEnvSrc(&env[1], C3D_RGB, GPU_CONSTANT, GPU_PREVIOUS, GPU_FRAGMENT_PRIMARY_COLOR);

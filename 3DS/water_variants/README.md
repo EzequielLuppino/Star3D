@@ -49,6 +49,13 @@ were each verified rendering on hardware.
 | 8 | v8_mirror60.txt | 900 | 2 | 60 | mirror lifted more: reflection onto the trees |
 | 9 | v9_blur2_fade700_m80.txt | 700 | 2 | 80 | combine the two fixes: hard fade + lifted mirror |
 | 10 | v10_softest.txt | 1200 | 2 | 75 | most reflection kept, max blur, mid mirror |
+| 11 | v11_fade_reflect_only.txt | 900 | 2 | 70 | + reflection-only fade (needs the build with S3D_WATER_FADE_REFLECT_ONLY) |
+
+**v11 needs a newer build** than the one that crashed: it sets
+`S3D_WATER_FADE_REFLECT_ONLY`, which decouples the refraction (pass 2) from the
+reflection fade so the faded near water keeps its base colour. That switch is in
+the build after the crash (md5 `74eddbe0...`), not yet on the console. Push it
+when the console is back, then fire v11.
 
 ## Reading the results
 

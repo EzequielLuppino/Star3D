@@ -1,0 +1,8 @@
+# v11 reflection-only fade: the fade drops the reflection but keeps the
+# refraction (water base colour) in the faded region. Needs a build with
+# S3D_WATER_FADE_REFLECT_ONLY (gated, default off). Fire the set first, then
+# the water knobs.
+set S3D_WATER_FADE_REFLECT_ONLY 1
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 70
