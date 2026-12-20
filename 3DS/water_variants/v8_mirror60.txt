@@ -1,0 +1,4 @@
+# v8 mirror 60: reflection lifted more, onto the trees
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 60

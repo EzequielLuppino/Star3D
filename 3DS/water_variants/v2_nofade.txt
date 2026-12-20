@@ -1,0 +1,4 @@
+# v2 no fade: how much rainbow the blur alone hides
+set S3D_WATER_FADE_AT 2000
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 70

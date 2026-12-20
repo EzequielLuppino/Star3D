@@ -1,0 +1,4 @@
+# v10 softest: most reflection kept, max blur, mid mirror
+set S3D_WATER_FADE_AT 1200
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 75

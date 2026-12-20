@@ -1,0 +1,4 @@
+# v5 no blur: the raw magnification striping
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 0
+set S3D_WATER_MIRROR_Y 70

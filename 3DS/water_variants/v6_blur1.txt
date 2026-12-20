@@ -1,0 +1,4 @@
+# v6 blur 1: half-res, between raw and quarter-res
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 1
+set S3D_WATER_MIRROR_Y 70

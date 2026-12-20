@@ -1,0 +1,4 @@
+# v3 aggressive fade: kill more of the near-water reflection
+set S3D_WATER_FADE_AT 700
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 70

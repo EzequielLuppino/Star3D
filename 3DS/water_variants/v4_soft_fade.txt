@@ -1,0 +1,4 @@
+# v4 soft fade: keep more reflection, trust the blur
+set S3D_WATER_FADE_AT 1100
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 70

@@ -1,0 +1,4 @@
+# v7 mirror 80: reflection lifted less, nearer the bank
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 80
