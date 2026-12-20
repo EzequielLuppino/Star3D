@@ -55,26 +55,42 @@ A better fade would attenuate only the reflection (pass 1) and leave the
 refraction (pass 2) intact. That needs the two passes to weight the fade
 differently - a combiner/shader change (e.g. scale the reflection by the fade in
 pass 1's combiner instead of zeroing the shared vertex alpha, or give pass 2 a
-fade-independent alpha). Not attempted blind: it touches the shared combiner and
-can't be verified on hardware with the console down. Worth trying first tomorrow
-if the preset sweep doesn't find a satisfying fade/blur/mirror combination.
+fade-independent alpha).
+
+**Attempted (gated, not HW-verified):** `S3D_WATER_FADE_REFLECT_ONLY` (default
+off). With it on, pass 2's alpha is just the konst alpha (ka) instead of
+PRIMARY_COLOR x konst, so the refraction stays at full strength where the
+reflection is faded. Preset v11 fires it. It compiles clean but could not be
+verified on hardware (the console crashed before this build could be pushed) -
+test it first tomorrow; if the faded near water keeps its base colour and the
+reflection still fades, that is the fix for the "tiny bit off".
 
 ## State when the session ended
 
-- Console: DOWN (pingable, no servers). Build `72DFCD40` was last running: the
-  runtime-fade build, water spot loaded, freeze off, baseline config
-  (fade 900 / blur 2 / mirror 70) fired via v1.
-- Repo: all committed (`4f6231c`, `4ad7eb0`, `6db8500`). Working tree clean
-  except these notes.
+- Console: DOWN since ~05:24 (pingable, no net server, no ftpd). It did not
+  recover over ~100 minutes of watching; it needs a physical power cycle. Build
+  `72DFCD40` was last running: the runtime-fade build, water spot loaded, freeze
+  off, baseline config (fade 900 / blur 2 / mirror 70) fired via v1.
+- Repo: all committed through `b26dd77`. Working tree clean. The current build on
+  disk is md5 `74eddbe0...` (adds the reflection-only fade option); it is NOT on
+  the console yet - push it when the console is back (`recover.sh` does).
 - The user's console env.txt (before the crash) had `S3D_WATER_MIRROR_Y=70` and
   `S3D_WATER_REFL_BLUR=2`.
 
 ## To resume tomorrow
 
-1. Power-cycle / relaunch the game on the console.
-2. Push the current build if needed (`make -C 3DS code NO_CIA=1 NO_GAMEDATA=1`,
-   then PUT /app.3dsx + GET /restart, or FTP when the app is down).
-3. `spot load water`, wait for the settle, `freeze 0` to hand control back.
-4. Walk the variants: `curl -X PUT --data-binary @3DS/water_variants/vN.txt
-   http://192.168.1.11:8080/cmd.txt`, ONE at a time with a pause, at the pond and
-   at a grazing angle. Pick the winner; bake its three values in as defaults.
+1. Power-cycle the console, launch the game.
+2. `3DS/water_variants/recover.sh` - pushes the current build (with the
+   reflection-only fade option), restarts, loads the water spot, releases the
+   freeze and fires the baseline. (Or push manually: `make -C 3DS code
+   NO_CIA=1 NO_GAMEDATA=1`, then PUT /app.3dsx + GET /restart.)
+3. Test in this order:
+   - **v11 first** (reflection-only fade) - the likely fix for the "tiny bit
+     off": the faded near water should keep its base colour while the reflection
+     fades. Needs the pushed build.
+   - Then walk v1-v10 (fade x blur x mirror), ONE at a time with a pause, at the
+     pond and at a grazing angle. `capture_all.sh` does the whole sweep and saves
+     a PNG per variant.
+4. Pick the winner; bake its values in as the code defaults
+   (`S3D_WATER_FADE_AT`, `S3D_WATER_REFL_BLUR`, `S3D_WATER_MIRROR_Y`, and
+   `S3D_WATER_FADE_REFLECT_ONLY` if v11 wins).
