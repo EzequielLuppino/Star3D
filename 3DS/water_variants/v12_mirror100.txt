@@ -1,0 +1,5 @@
+# v12 mirror 100: reflection samples lower screen rows (the scene, not the sky
+# edge). Fixes the white-line clamping at mirror 70 when the pond sits mid-screen.
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 100

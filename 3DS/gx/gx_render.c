@@ -224,9 +224,12 @@ static bool s_ws_mirror;
 // about. The reflection texgen's t/q equals the vertex's own screen row / 240,
 // and the fold maps it to a screen row; the u-vector's q-term offset shifts that
 // mirror line. offset = (240 - 2*line)/256. 120 = the screen centre (the
-// GameCube's fake mirror); a smaller line (the pond's far edge / the water-plane
-// horizon, ~60-95 for the hub) lifts the reflection so the scene above the pond
-// (trees, sky) lands on the water instead of the near bank. 0 = auto (horizon).
+// GameCube's fake mirror); a smaller line lifts the reflection toward the scene
+// above the pond, but too low (70-90 with the pond mid-screen) samples past the
+// top of the screen copy, which clamps to the bright top-edge tile as pale
+// white lines across the water. 100 is the tuned compromise (user A/B,
+// 2026-12-20): the white lines are gone at the pond and the near bank does not
+// smear yet (110 brought the bank-edge lines back). 0 = auto (horizon).
 static float s_ws_mirror_line = -1.0f;
 // S3D_WATER_FADE_AT / 1000: the reflection fade threshold s/q (water.v.pica's
 // fadeconst.x); 2 = off
@@ -3442,10 +3445,11 @@ static void bind_copy(int u, const GxTexObjData* obj, const GxCopyTex* copy) {
     // S3D_WATER_REFL_BLUR: the water reflection samples the screen copy heavily magnified at
     // grazing angles, where bilinear magnification turns the mirror into rainbow striping.
     // Sampling a coarser mip (a box blur) softens it. The level is a floor on top of the
-    // game's own blur for this copy; 0 (default) leaves it untouched.
+    // game's own blur for this copy. 2 (the copy's deepest level) is the default: the user
+    // A/B'd 0 vs 2 on 2026-12-20 and 0 showed colour lines.
     int blur = gx_copytex_blur_level(copy, obj->data, false);
     static int refl_blur = -1;
-    CFG_LIVE(refl_blur, cfg_int("S3D_WATER_REFL_BLUR", 0));
+    CFG_LIVE(refl_blur, cfg_int("S3D_WATER_REFL_BLUR", 2));
     if (refl_blur > blur && refl_blur <= copy->mip_levels) blur = refl_blur;
     if (blur > 0) PROF_COUNT("gx.copytex_blur_applied", 1);
     ct = copy_level(ct, blur, u, 0);
@@ -3808,11 +3812,12 @@ static void water_split_prepare(void) {
     // mirror and leaves the pond reflecting its near bank (Fox's own smear); the
     // water-plane horizon (~60 for the hub camera) lifts the reflection onto the
     // trees but pushes the near water's sample off the top of the copy, which
-    // wraps to rainbow garbage. 90 is the tuned compromise: the reflection lifts
-    // toward the scene above the pond while the nearest visible water still
-    // samples in bounds. 0 = auto (horizon).
+    // wraps to rainbow garbage. Too low also clamps onto the bright top-edge
+    // tile (pale white lines across the water). 100 is the tuned compromise
+    // (user A/B, 2026-12-20): the lines are gone at the pond and the near bank
+    // does not smear yet. 0 = auto (horizon).
     static int mirror_y_cfg = -1;
-    CFG_LIVE(mirror_y_cfg, cfg_int("S3D_WATER_MIRROR_Y", 90));
+    CFG_LIVE(mirror_y_cfg, cfg_int("S3D_WATER_MIRROR_Y", 100));
     if (mirror_y_cfg > 0) {
         s_ws_mirror_line = (float)mirror_y_cfg;
     } else if (s_ws_on) {

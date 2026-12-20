@@ -1,0 +1,5 @@
+# v13 mirror 110: even lower reflection sample rows; the near-bank smear returns
+# but the white-line clamping is gone. A/B against v12.
+set S3D_WATER_FADE_AT 900
+set S3D_WATER_REFL_BLUR 2
+set S3D_WATER_MIRROR_Y 110
