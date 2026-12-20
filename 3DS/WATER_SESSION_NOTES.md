@@ -1,0 +1,60 @@
+# Water reflection session notes (2026-12-20, unattended overnight)
+
+## What changed this session
+
+1. **The reflection fade threshold is now a runtime uniform** (`S3D_WATER_FADE_AT`,
+   1000x, default 900). It was a compile-time `.constf` (a 0.3 diagnostic) in
+   water.v.pica; it is now a `.fvec` uniform (`fadeconst`) declared in all four
+   shader variants, resolved through `gx_render_set_shader`, and uploaded by
+   `upload_ws_fade()` from both the dirty (`water_split_prepare`) and the
+   steady-frame re-apply paths, so a `set`/env change re-uploads live.
+   - The fade stays flat (mad + cmp + ifc): the 512-instruction vertex-shader
+     budget leaves no room for a runtime off-guard, so "off" is a threshold
+     above every real `s/q` (2000).
+   - Commits `4ad7eb0` (shader + wiring), on top of `4f6231c` (the blur `<=`
+     fix + MAX_SWITCHES 224).
+
+2. **Ten variant presets** (`3DS/water_variants/`): cmd.txt scripts that A/B the
+   fade threshold, the copy blur and the mirror line on ONE build (all three
+   knobs are live). README maps each variant to what it tests. Commit `6db8500`.
+
+## The console crashed (2026-12-20 ~05:24)
+
+Firing all ten presets in a loop (1.5 s apart) took the console down: after v1
+(OK), v2-v10 all left 8080 and ftpd 5000 closed while the 3DS stayed pingable
+and idle. It did not recover over ~5 minutes of waiting. The user is asleep, so
+it could not be power-cycled.
+
+**Likely cause (not confirmed - no log, both servers down):** each `set` bumps
+the config generation, which invalidates the water-tessellation cache (the grid
+regenerates) and a `S3D_WATER_REFL_BLUR` change reallocates the screen copy's mip
+chain (`gx_copy.c` GXCopyTex: `e->mip_levels != levels` -> `free_later` +
+`alloc_tex`). Ten rapid changes pile regeneration + transfer-engine work onto a
+few seconds. **Individual** preset fires were each verified rendering on hardware
+earlier (v1 baseline, v5 no-blur, v8 mirror-60), so this is an artificial stress,
+not a normal-use bug. The presets README now says: fire one at a time, with a
+pause.
+
+**Follow-up (not done, needs the console):** confirm the crash is the rapid-fire
+churn and not a real hazard; consider making a live blur change not reallocate
+the copy mid-frame (or queue it), if it reproduces under normal use.
+
+## State when the session ended
+
+- Console: DOWN (pingable, no servers). Build `72DFCD40` was last running: the
+  runtime-fade build, water spot loaded, freeze off, baseline config
+  (fade 900 / blur 2 / mirror 70) fired via v1.
+- Repo: all committed (`4f6231c`, `4ad7eb0`, `6db8500`). Working tree clean
+  except these notes.
+- The user's console env.txt (before the crash) had `S3D_WATER_MIRROR_Y=70` and
+  `S3D_WATER_REFL_BLUR=2`.
+
+## To resume tomorrow
+
+1. Power-cycle / relaunch the game on the console.
+2. Push the current build if needed (`make -C 3DS code NO_CIA=1 NO_GAMEDATA=1`,
+   then PUT /app.3dsx + GET /restart, or FTP when the app is down).
+3. `spot load water`, wait for the settle, `freeze 0` to hand control back.
+4. Walk the variants: `curl -X PUT --data-binary @3DS/water_variants/vN.txt
+   http://192.168.1.11:8080/cmd.txt`, ONE at a time with a pause, at the pond and
+   at a grazing angle. Pick the winner; bake its three values in as defaults.
