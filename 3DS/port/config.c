@@ -5,7 +5,7 @@
 #include <string.h>
 #include "log.h"
 
-#define MAX_SWITCHES 224
+#define MAX_SWITCHES 320  // 224 was full on 2026-12-20 (the perf loop's test switches)
 
 typedef struct {
     const char* name;

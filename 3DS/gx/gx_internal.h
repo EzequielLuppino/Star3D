@@ -575,7 +575,14 @@ void gx_tev_dump_program(const GxUnitMap* map);
 int gx_tev_ras_channel(void);
 void gx_tev_set_frag_secondary(bool on);
 void gx_tev_set_frag_primary(int mode);  // Channel 0 color from fragment lighting (S3D_FRAG_CH0): 0 off, 1 direct, 2 rewrite
-bool gx_tev_frag_primary_ok(void);        // Mode 2: the rewrite fit and the program compiled exactly
+bool gx_tev_frag_primary_ok(void);
+// Far layer prototype (gx_init.c / gx_render.c, S3D_FAR_LAYER)
+C3D_Tex* gx_far_layer_tex(void);
+void* gx_far_layer_depth(void);
+bool gx_far_layer_bound(void);
+bool gx_far_layer_bind(bool on);
+void gx_far_layer_create(void);
+void gx_far_composite(void);        // Mode 2: the rewrite fit and the program compiled exactly
 bool gx_tev_reads_ch1_color(void);
 
 // gx_tex.c

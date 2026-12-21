@@ -5005,3 +5005,55 @@ that also makes the clamp exact (primary = clamp(amb + sum), times mat).
 - Bench (this boot's VRAM split differs: GPU p3d ~32, ppf ~5.4):
   S3D_FRAG_CH0 0 / 1 / 2 = frame 40.81 / 40.26 / 40.07 ms, GPU 31.98 /
   31.31 / 31.02. Mode 2 stays opt-in (not looked at; +0.2 ms).
+
+### FAR2 re-priced (2026-12-20, build 2A7FA062)
+
+Frozen 3D hub, `bench 90 3 S3D_DBG_FAR2 0 1600 800 400` (second eye skips
+cached draws wholly beyond the distance): frame 39.94 / 38.21 / 34.38 /
+33.39 ms, p3d 30.96 / 29.05 / 24.49 / 23.39. Ceiling at 800: -5.6 ms.
+
+Design notes before building:
+- Plain reprojection (right eye = left eye's far pixels, shifted) leaves
+  disocclusion gaps beside near objects in front of far scenery: hole width
+  ~ sep * conv / z, ~1.6 px at z 400, ~6 px at z 100 (sep 0.04, conv 80).
+- Clean variant: far opaque cached draws go once into an offscreen far
+  layer (own depth), composited into both eyes (eye 0 as drawn, eye 1
+  shifted by the far parallax: < 1 px error beyond 800) after the last far
+  draw and before the transparent pass / the game's screen copies; coverage
+  from the layer's depth (copied as a texture, alpha-tested), depth-tested
+  against the eyes so near draws stay in front. Costs to price: layer
+  clear, depth copy, two full-screen composites (~1-1.5 ms est.). Net est.
+  ~-4 ms (~40 -> ~36 ms). Open: the hook at the start of the transparent
+  pass, the 8 px edge strip in the right eye, depth-based effects and decal
+  passes on far ground seeing a constant depth, blended far draws (stay
+  per eye).
+
+### FAR2 prototype: the far layer (S3D_FAR_LAYER, opt-in; build E056B919)
+
+gx_render.c far_layer_draw / gx_far_composite, gx_init.c gx_far_layer_*:
+in stereo frames, opaque cached draws wholly beyond S3D_FAR_LAYER (view
+distance) draw once into a 256x512 RGBA8 + D24S8 target made from a texture
+(eye 0's view, stencil 1 where drawn) instead of into both eyes; the game
+calls gx_far_composite after renderObjects (lightmap.c.sed, recorded:
+gxrec.list), before its screen copies and transparent passes (the frame end
+as a fallback). The composite draws a quad per eye just in front of the
+cleared depth (GEQUAL, colour only), sampling the layer colour and its
+depth/stencil buffer read as RGBA8 (stencil = R), alpha test > 0; eye 1
+shifted by the far parallax (twice the layer distance). The layer must be
+made at boot (env.txt S3D_FAR_LAYER): later there is no 1 MB of VRAM left.
+Testing switches: S3D_FAR_LAYER_FLIPV, _SCH, _AXIS, _SIGN (defaults right).
+
+- 3D hub: 193 far draws/frame into the layer, 13 binds, 1 clear, 1 composite.
+- Left eye (render capture) vs the layer off: 29 of 96000 pixels differ by
+  more than 24. Right eye: the user saw no difference live (layer on / off).
+- Same boot, frozen 3D hub: S3D_FAR_LAYER 0 / 800 = frame 42.41 / 38.19 ms,
+  GPU 33.50 / 29.01. The 0 side already pays for the reservation (less VRAM
+  for the display list mirror: ~2 ms above earlier baselines of 40.3-40.8),
+  so the net against a build without the layer is about -2..2.5 ms.
+- Hang found and fixed: a render capture's override passes (id, tint, light,
+  normals) froze the GPU with the layer active; the layer now sits those
+  frames out (gx_capture_mode). MAX_SWITCHES 224 -> 320 (config.c): the
+  table was full, later switches could not change live.
+- Open for a full build: the VRAM cost (reservation vs the mirror), the
+  right eye's edge strip, depth readers (the 640x480 depth copy) seeing no
+  far depth, more spots than the hub.

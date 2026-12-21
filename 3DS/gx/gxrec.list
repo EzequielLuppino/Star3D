@@ -170,6 +170,8 @@ cmd void gx_hud_set_map(float src_x, float src_y, float scale, float dst_x, floa
 manual bool gx_offscreen_begin(float x, float y, float w, float h, int res)
 manual void gx_offscreen_end(void)
 cmd void gx_draw_discard(bool on)
+# Far layer prototype (S3D_FAR_LAYER): composite point, after the game's opaque objects
+cmd void gx_far_composite(void)
 # Fur / grass budgets and "3D: reduced" (game thread): stereo unless a HUD or
 # offscreen pass is open, which the render thread toggles; answered from the
 # frame's stereo flag and the recorder's pass tracking

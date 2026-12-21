@@ -670,9 +670,64 @@ static void report_vertex_work(void) {
 float g_gx_draw_w;
 
 // C3D_DrawElements once per eye
+// --- Far layer (S3D_FAR_LAYER prototype, perf loop 2026-12-20) ------------------
+// In stereo frames, opaque cached draws wholly beyond S3D_FAR_LAYER (view
+// distance, live; 0 = off) draw once, with eye 0's view, into a separate
+// target (gx_init.c gx_far_layer_bind) instead of into both eyes; their
+// stencil marks what they drew. gx_far_composite (recorded, called after the
+// game's opaque objects, before its screen copies and transparent passes;
+// the frame end as a fallback) draws the layer into each eye where nothing
+// nearer was drawn: as is for eye 0, shifted by the far parallax for eye 1.
+// FAR2 priced the ceiling at -5.6 ms of frame at the 3D hub (beyond 800).
+static int s_far_dist;
+static u32 s_far_frame;
+static bool s_far_used, s_far_done;
+static void far_clear(void);
+
+static bool far_layer_draw(u32 count, const void* indices) {
+    if (s_far_frame != s_frame_number) {
+        s_far_frame = s_frame_number;
+        s_far_used = s_far_done = false;
+    }
+    bool far = s_far_dist > 0 && !s_far_done && !s_raw_draw && s_eye_stereo[0][0] != 0.0f &&
+               g_gx_draw_w > (float)s_far_dist && g_gx.pixel.blend_mode == GX_BM_NONE && g_gx.pixel.z_update &&
+               !s_eye_rebind && gx_capture_mode() == GX_CAP_NONE;  // The capture's override passes draw as usual
+    bool bound = gx_far_layer_bound();
+    if (!far) {
+        if (bound) {
+            gx_far_layer_bind(false);
+            C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
+        }
+        return false;
+    }
+    if (!bound) {
+        if (!gx_far_layer_bind(true)) return false;
+        if (!s_far_used) {
+            far_clear();
+            s_far_used = true;
+        }
+        PROF_COUNT("gx.far_layer_binds", 1);
+    }
+    C3D_SetViewport(0, 0, 240, 400);
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0], s_scissor[1], s_scissor[2], s_scissor[3]);
+    if (memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], s_eye_proj[0].r, sizeof(C3D_Mtx)))
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[0]);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[0][0], s_eye_stereo[0][1], s_eye_stereo[0][2],
+                  s_eye_stereo[0][3]);
+    C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
+    C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+    prune_state();
+    gx_gpu_sync_before_draw();
+    C3D_DrawElementsFast(count, C3D_UNSIGNED_SHORT, indices);
+    PROF_COUNT("gx.far_layer_draws", 1);
+    return true;
+}
+
 static void draw_eyes(u32 count, const void* indices) {
     apply_vsrc();
     count_vertex_work(count);
+    CFG_LIVE(s_far_dist, cfg_int("S3D_FAR_LAYER", 0));
+    if (s_eyes != 1 && (s_far_dist > 0 || gx_far_layer_bound()) && far_layer_draw(count, indices)) return;
     if (s_eyes == 1) {
         prune_state();
         gx_gpu_sync_before_draw();
@@ -726,6 +781,22 @@ static void draw_eyes(u32 count, const void* indices) {
     static int far2 = -1;
     CFG_LIVE(far2, cfg_int("S3D_DBG_FAR2", 0));
     bool one_eye = far2 > 0 && s_eye_stereo[0][0] != 0.0f && g_gx_draw_w > (float)far2;
+    // FAR2 prototype pricing (temporary): how the game interleaves far opaque
+    // cached draws with the rest, i.e. how many render target switches a
+    // separate far layer would need (counters gx.far2_*)
+    if (far2 > 0 && s_eye_stereo[0][0] != 0.0f) {
+        static u32 last_frame;
+        static int last_far = -1;
+        bool far = g_gx_draw_w > (float)far2 && g_gx.pixel.blend_mode == GX_BM_NONE && g_gx.pixel.z_update;
+        if (last_frame != s_frame_number) {
+            last_frame = s_frame_number;
+            last_far = -1;
+        }
+        if (far) PROF_COUNT("gx.far2_opaque_draws", 1);
+        if (g_gx_draw_w > (float)far2 && !far) PROF_COUNT("gx.far2_other_draws", 1);
+        if (last_far >= 0 && last_far != (int)far) PROF_COUNT("gx.far2_switches", 1);
+        last_far = far;
+    }
     // S3D_DBG_FARHALF=<view distance> (testing, live): cached draws wholly beyond it
     // draw only the first half of their triangles in both eyes (holes in the
     // picture): prices a half-detail level for distant geometry (perf loop round 3)
@@ -2395,6 +2466,7 @@ void gx_render_flush_new_writes(void) {
 
 void gx_render_frame_end(void) {
     report_vertex_work();
+    gx_far_composite();  // Fallback: the composite point was not reached this frame
     gx_render_flush();
     gx_copy_frame_end();
     reuse_check();
@@ -4816,4 +4888,165 @@ void gx_render_clear_efb_rect(u32 left, u32 top, u32 wd, u32 ht) {
     // Re-apply the game's state on the next draw
     g_gx.dirty = GX_DIRTY_ALL;
     g_gx.posmtx_rows |= 7;
+}
+
+// --- Far layer clear and composite (see far_layer_draw) ----------------------------
+
+// Two triangles over the whole viewport: clip (-1..1) at clip depth z, with
+// texture coordinates (u0, v0)..(u1, v1) on units 0 and 1 (framebuffer x
+// along u, framebuffer y along v)
+static void far_quad(GxOutVertex* v, u16* idx, u16 base, float z, float u0, float v0, float u1, float v1) {
+    static const float xs[4] = { -1, 1, 1, -1 }, ys[4] = { -1, -1, 1, 1 };
+    for (int i = 0; i < 4; i++) {
+        memset(&v[i], 0, sizeof(v[i]));
+        v[i].pos[0] = xs[i];
+        v[i].pos[1] = ys[i];
+        v[i].pos[2] = z;
+        v[i].color[0] = v[i].color[1] = v[i].color[2] = v[i].color[3] = 0;
+        float u = xs[i] < 0 ? u0 : u1, t = ys[i] < 0 ? v0 : v1;
+        v[i].tc[0][0] = v[i].tc[1][0] = u;
+        v[i].tc[0][1] = v[i].tc[1][1] = t;
+    }
+    idx[0] = base; idx[1] = base + 1; idx[2] = base + 2;
+    idx[3] = base; idx[4] = base + 2; idx[5] = base + 3;
+}
+
+// Vertex shader state for screen-space quads: identity position matrix and
+// projection (framebuffer clip space), no stereo, no lighting, units 0 and 1
+// take the vertex texture coordinates as they are
+static void far_quad_shader(void) {
+    for (int r = 0; r < 3; r++) C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_posmtx + r, r == 0, r == 1, r == 2, 0.0f);
+    C3D_Mtx m;
+    Mtx_Identity(&m);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &m);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, 0.0f, 0.0f, 0.0f, 0.0f);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_lighting, false);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_fraglit, false);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_nrmout, false);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_warpon, false);
+    for (int u = 0; u < 3; u++) {
+        int base = s_loc_texmtx + u * 3;
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 0, 1.0f, 0.0f, 0.0f, 0.0f);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 1, 0.0f, 1.0f, 0.0f, 0.0f);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 2, 0.0f, 0.0f, 0.0f, 1.0f);
+        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_tcaff + u, true);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_texsrc + u, u < 2 ? 1.0f : 0.0f, u < 2 ? 0.0f : 2.0f, 0.0f, 0.0f);
+    }
+    gx_shader_select(GX_VSH_UNLIT);
+    use_layout(LAYOUT_STD, 1.0f, 1.0f);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthMap(true, -1.0f, 0.0f);
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+    C3D_LightEnvBind(NULL);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+}
+
+static void far_draw_quad(const GxOutVertex* batch, const u16* idx, int vy) {
+    C3D_SetViewport(0, vy, 240, 400);
+    set_vsrc(VS_STD, batch, NULL);
+    apply_vsrc();
+    prune_state();
+    gx_gpu_sync_before_draw();
+    C3D_DrawElementsFast(6, C3D_UNSIGNED_SHORT, idx);
+}
+
+static void far_restore(void) {
+    s_batch_vstart = s_vused;
+    s_batch_istart = s_iused;
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    gx_tev_hw_invalidate();
+    g_gx.dirty = GX_DIRTY_ALL;
+    g_gx.posmtx_rows |= 7;
+}
+
+// The layer (bound) to color 0, depth far, stencil 0
+static void far_clear(void) {
+    gx_render_flush();
+    u16* idx;
+    u16 base;
+    GxOutVertex* v = gx_render_alloc_vertices(4, 6, &idx, &base);
+    if (!v) return;
+    far_quad(v, idx, base, -1.0f / 65536.0f, 0, 0, 0, 0);
+    far_quad_shader();
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    for (int i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_TexEnvBufUpdate(C3D_Both, 0);
+    gx_tev_hw_invalidate();
+    C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0xFF);
+    C3D_StencilOp(GPU_STENCIL_REPLACE, GPU_STENCIL_REPLACE, GPU_STENCIL_REPLACE);
+    far_draw_quad(&s_vbuf[s_batch_vstart], idx, 0);
+    far_restore();
+    PROF_COUNT("gx.far_layer_clears", 1);
+}
+
+void gx_far_composite(void) {
+    if (s_far_frame != s_frame_number || !s_far_used || s_far_done) {
+        s_far_done = true;
+        return;
+    }
+    s_far_done = true;
+    if (gx_far_layer_bound()) gx_far_layer_bind(false);
+    C3D_Tex* tex = gx_far_layer_tex();
+    void* depth = gx_far_layer_depth();
+    if (!tex || !depth) return;
+    gx_render_flush();
+    // Testing switches (live) to settle the orientation on hardware
+    static int flipv, sch = 0, axis, sign = 1;
+    CFG_LIVE(flipv, cfg_int("S3D_FAR_LAYER_FLIPV", 0));
+    CFG_LIVE(sch, cfg_int("S3D_FAR_LAYER_SCH", 0));
+    CFG_LIVE(axis, cfg_int("S3D_FAR_LAYER_AXIS", 0));
+    CFG_LIVE(sign, cfg_int("S3D_FAR_LAYER_SIGN", 1));
+
+    u16* idx;
+    u16 base;
+    GxOutVertex* v = gx_render_alloc_vertices(8, 12, &idx, &base);
+    if (!v) return;
+    // Just in front of the cleared depth (PICA depth = -z): only pixels
+    // nothing was drawn on pass the GEQUAL test
+    float z = (float)(g_gx.clear_z & 0xFFFFFF) / 16777215.0f - 1.0f;
+    if (z > -1.0f / 65536.0f) z = -1.0f / 65536.0f;
+    z -= 1.0f / 65536.0f;
+    float u1 = 240.0f / 256.0f, v1 = 400.0f / 512.0f;
+    float va = flipv ? 1.0f : 0.0f, vb = flipv ? 1.0f - v1 : v1;
+    // Eye 1: the far parallax (beyond twice the layer distance) between the eyes
+    float w = 2.0f * (float)s_far_dist;
+    float shift = (s_eye_stereo[1][0] - s_eye_stereo[0][0]) * (1.0f - s_eye_conv / w) * 0.5f * (float)sign;
+    float du = axis ? shift * u1 : 0.0f, dv = axis ? 0.0f : shift * (vb - va);
+    far_quad(v, idx, base, z, 0, va, u1, vb);
+    far_quad(v + 4, idx + 6, base + 4, z, du, va + dv, u1 + du, vb + dv);
+
+    far_quad_shader();
+    C3D_Tex dtex = *tex;
+    dtex.data = depth;
+    C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetFilter(&dtex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    C3D_TexSetWrap(&dtex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    C3D_TexBind(0, tex);
+    C3D_TexBind(1, &dtex);
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE1, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    static const GPU_TEVOP_A ops[4] = { GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_G, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA };
+    C3D_TexEnvOpAlpha(env, ops[sch & 3], GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    for (int i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_TexEnvBufUpdate(C3D_Both, 0);
+    gx_tev_hw_invalidate();
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
+    const GxOutVertex* batch = &s_vbuf[s_batch_vstart];
+    far_draw_quad(batch, idx, s_eye_y[0]);
+    far_draw_quad(batch, idx + 6, s_eye_y[1]);
+    far_restore();
+    PROF_COUNT("gx.far_layer_composites", 1);
 }

@@ -58,3 +58,11 @@ s|^                    if (t == 2 \|\| t == 1) {$|                    if (port_s
 _Bool port_stars_enabled(void);
 s|^            drawSkyStars();$|            if (port_stars_enabled()) drawSkyStars();|
 s|^        drawSkyStars();$|        if (port_stars_enabled()) drawSkyStars();|
+# Far layer prototype (gx_render.c, S3D_FAR_LAYER): the far opaque draws are
+# all in by the end of the opaque objects; composite them into both eyes there,
+# before the screen copies (motion blur, reflections, blur, heat) and the
+# transparent passes read or blend over the eyes
+1i\
+void gx_far_composite(void);
+s|^    renderObjects(buf);$|    renderObjects(buf);\
+    gx_far_composite();|

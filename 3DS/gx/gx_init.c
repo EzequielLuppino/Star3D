@@ -296,6 +296,7 @@ static void setup_big_target(void) {
     }
     big_target->frameBuf.width = 240;
     big_target->frameBuf.height = 800;
+    if (stereo && cfg_int("S3D_FAR_LAYER", 0) > 0) gx_far_layer_create();
     if (aa_enabled) LOG_INFO("gx", "antialiasing ready (480x800, downscaled)");
     if (wide_enabled) LOG_INFO("gx", "800x240 wide mode ready");
     // Mono draws into the first 240x400 of the big target instead of its own
@@ -1088,6 +1089,53 @@ void gx_offscreen_end(void) {
 
 bool gx_offscreen_active(void) {
     return offscreen_active;
+}
+
+// Far layer (S3D_FAR_LAYER prototype, gx_render.c): far opaque draws of a
+// stereo frame render once into this 256x512 target (240x400 used, eye 0's
+// view) and are composited into both eyes. Made from a texture so the
+// composite can sample it; its depth/stencil buffer is sampled too (the
+// stencil marks what was drawn). 1 MB of VRAM, made on first use.
+static C3D_Tex far_tex;
+static C3D_RenderTarget* far_target;
+static bool far_failed;
+
+C3D_Tex* gx_far_layer_tex(void) { return far_target ? &far_tex : NULL; }
+void* gx_far_layer_depth(void) { return far_target ? far_target->frameBuf.depthBuf : NULL; }
+
+// Made at boot when env.txt sets S3D_FAR_LAYER (later the display list
+// cache's VRAM mirror and the copy textures have taken the VRAM), else on
+// first use if there is room
+void gx_far_layer_create(void) {
+    if (far_target || far_failed) return;
+    if (C3D_TexInitVRAM(&far_tex, 256, 512, GPU_RGBA8))
+        far_target = C3D_RenderTargetCreateFromTex(&far_tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+    if (!far_target) {
+        far_failed = true;
+        if (far_tex.data) C3D_TexDelete(&far_tex);
+        LOG_WARN("gx", "far layer: no VRAM for the 256x512 target");
+    } else {
+        LOG_INFO("gx", "far layer ready (256x512 RGBA8 + D24S8)");
+    }
+}
+
+// Is the far layer the target being drawn on now?
+bool gx_far_layer_bound(void) {
+    const C3D_FrameBuf* fb = C3D_GetFrameBuf();
+    return far_target && fb && fb->colorBuf == far_target->frameBuf.colorBuf;
+}
+
+// on: draw on the far layer (false if unavailable); off: back to the game's target
+bool gx_far_layer_bind(bool on) {
+    if (!on) {
+        if (gx_far_layer_bound()) draw_on_game();
+        return true;
+    }
+    if (!frame_active || !frame_stereo || hud_active || offscreen_active || !big_target || frame_lowres) return false;
+    gx_far_layer_create();
+    if (!far_target) return false;
+    C3D_FrameDrawOn(far_target);
+    return true;
 }
 
 bool port_shadows_enabled(void);
