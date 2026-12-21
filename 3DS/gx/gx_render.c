@@ -126,7 +126,7 @@ static bool s_frag_spec;          // Current TEV program reads channel 1 color f
 static bool s_vsh_lit, s_vsh_warp;
 static bool s_dbg_fragnq;  // S3D_DBG_NOLIGHT=2/3: a lit draw outputs the fragment lighting normal instead
 static bool s_dbg_fraglit; // S3D_DBG_NOLIGHT=3: and its channel 0 lights run in fragment lighting (pricing)
-static bool s_frag_pri;    // Channel 0 lit per pixel (S3D_FRAG_CH0): fragment primary color, see frag_ch0_ok
+static int s_frag_pri;     // Channel 0 lit per pixel (S3D_FRAG_CH0): 0 no, 1 register material, 2 vertex color material
 static int s_light_count;  // Lights the vertex shader evaluates (0 when lighting is off)
 // Leaner vertex shaders (MULTICORE_PLAN.md): per texture slot, the affine
 // fast path (bool tcaff) and whether the slot is sampled; unused slots 1 and
@@ -2809,124 +2809,25 @@ static float clamp1(float v) {
     return v > 1.0f ? 1.0f : v;
 }
 
-// Lights of channel 1 -> the specular lights (runs when the TEV program or the lights change).
-// chan 0: channel 0's lights instead (S3D_DBG_NOLIGHT=3 pricing only)
-static void setup_spec_lights_ch(int chan) {
-    const GxChannel* ch = &g_gx.chan[chan];
-    GXColor m = ch->mat_src == GX_SRC_REG ? g_gx.chan_mat[chan] : (GXColor){ 255, 255, 255, 255 };
-    C3D_Material mtl = {
-        .ambient = { 1.0f, 1.0f, 1.0f },
-        .specular0 = { color_f(m.r), color_f(m.g), color_f(m.b) },
-    };
-    C3D_LightEnvMaterial(&s_fog_env, &mtl);
-    C3D_LightEnvLut(&s_fog_env, GPU_LUT_D0, GPU_LUTINPUT_LN, true,
-                    ch->diff_fn != GX_DF_NONE ? &s_spec_d0 : NULL);
-    bool spec = ch->attn_fn == GX_AF_SPEC;
-    // The spotlight LUT input is shared by the environment; the attenuation
-    // function belongs to the channel, so every light agrees on it
-    C3D_LightEnvLut(&s_fog_env, GPU_LUT_SP, spec ? GPU_LUTINPUT_NH : GPU_LUTINPUT_SP, true, NULL);
-
-    int n = 0;
-    for (int i = 0; i < GX_NUM_LIGHTS && n < SPEC_LIGHTS; i++) {
-        if (!(ch->light_mask & (1 << i))) continue;
-        const GxLight* l = &g_gx.lights[i];
-        C3D_Light* pl = &s_spec_light[n];
-        float scale = 1.0f;
-        const C3D_LightLut* sp = NULL;
-        const C3D_LightLutDA* da = NULL;
-        if (spec) {
-            float len = sqrtf(l->pos[0] * l->pos[0] + l->pos[1] * l->pos[1] + l->pos[2] * l->pos[2]);
-            float inv = len > 1e-6f ? 1.0f / len : 0.0f;
-            C3D_FVec dir = FVec4_New(l->pos[0] * inv, l->pos[1] * inv, l->pos[2] * inv, 0.0f);
-            C3D_LightPosition(pl, &dir);
-            sp = spec_sp_entry(SPEC_LUT_SPEC, l->a, l->k);
-        } else {
-            C3D_FVec pos = FVec4_New(l->pos[0], l->pos[1], l->pos[2], 1.0f);
-            C3D_LightPosition(pl, &pos);
-            if (ch->attn_fn == GX_AF_SPOT) {
-                if (l->a[0] != 1.0f || l->a[1] != 0.0f || l->a[2] != 0.0f) {
-                    sp = spec_sp_entry(SPEC_LUT_SPOT, l->a, l->k);
-                    C3D_LightSpotDir(pl, l->dir[0], l->dir[1], l->dir[2]);
-                }
-                if (l->k[1] != 0.0f || l->k[2] != 0.0f) {
-                    da = spec_da_entry(l->k);
-                } else if (l->k[0] > 0.0f) {
-                    scale = 1.0f / l->k[0];
-                }
-            }
-        }
-        C3D_LightSpecular0(pl, clamp1(color_f(l->color.r) * scale), clamp1(color_f(l->color.g) * scale),
-                           clamp1(color_f(l->color.b) * scale));
-
-        C3D_LightSpotEnable(pl, sp != NULL);
-        if (sp && (s_spec_sp_bound[n] != sp || s_spec_sp_gen[n] != spec_sp_gen(sp))) {
-            C3D_LightSpotLut(pl, (C3D_LightLut*)sp);
-            s_spec_sp_bound[n] = sp;
-            s_spec_sp_gen[n] = spec_sp_gen(sp);
-        }
-        C3D_LightDistAttnEnable(pl, da != NULL);
-        if (da && (s_spec_da_bound[n] != da || s_spec_da_gen[n] != spec_da_gen(da))) {
-            C3D_LightDistAttn(pl, (C3D_LightLutDA*)da);
-            s_spec_da_bound[n] = da;
-            s_spec_da_gen[n] = spec_da_gen(da);
-        }
-        C3D_LightEnable(pl, true);
-        n++;
-    }
-    for (; n < SPEC_LIGHTS; n++) C3D_LightEnable(&s_spec_light[n], false);
-}
-
-// Per-pixel channel 0 (S3D_FRAG_CH0; perf loop 2026-12-20: priced at about
-// -2.4 ms of frame in the 3D hub, the vertex shader is the GPU's wall). Can
-// the current channel 0 go through fragment lighting? Register material and
-// ambient (the PICA material is per draw), clamped diffuse (the PICA's
-// diffuse term is max(L.N, 0)), no specular attenuation, unlit alpha (the
-// vertex shader keeps computing the alpha), at most SPEC_LIGHTS lights, and
-// the environment free: no channel 1 specular (s_frag_spec) and no fog light
-// (it also feeds the primary color). Everything else stays per vertex.
-static bool frag_ch0_ok(void) {
-    // Default on: no visible change at the live hub (user check 2026-12-20)
-    static int on = 1;
-    CFG_LIVE(on, cfg_int("S3D_FRAG_CH0", 1));
-    if (!on || g_gx.num_chans < 1) return false;
-    const GxChannel* cc = &g_gx.chan[0];
-    const GxChannel* ac = &g_gx.chan[2];
-    if (!cc->enable || !(cc->light_mask & 0x7F)) return false;  // Unlit: nothing to move
-    if (cc->mat_src != GX_SRC_REG) { PROF_COUNT("gx.fragch0_no_matvtx", 1); return false; }
-    if (cc->amb_src != GX_SRC_REG) { PROF_COUNT("gx.fragch0_no_ambvtx", 1); return false; }
-    if (cc->diff_fn != GX_DF_CLAMP) { PROF_COUNT("gx.fragch0_no_difffn", 1); return false; }
-    if (cc->attn_fn == GX_AF_SPEC) { PROF_COUNT("gx.fragch0_no_spec", 1); return false; }
-    if (ac->enable && ac->light_mask) { PROF_COUNT("gx.fragch0_no_alphalit", 1); return false; }
-    if (__builtin_popcount(cc->light_mask & 0x7F) > SPEC_LIGHTS) { PROF_COUNT("gx.fragch0_no_lights", 1); return false; }
-    if (s_fog_on && s_fog_frag && g_gx.pixel.fog_type != GX_FOG_NONE) { PROF_COUNT("gx.fragch0_no_fog", 1); return false; }
-    return true;
-}
-
-// Channel 0's lights as diffuse fragment lights: primary color =
-// emission + sum(diffuse_i * max(L.N, 0) * spot_i * dist_i), with the
-// material in the PICA material (citro3d multiplies it into each light):
-// emission = mat * amb, diffuse = mat. GX clamps (amb + sum) before the
-// material, the PICA the whole sum after it, so only over-bright light
-// sums (> 1) come out brighter than on the GameCube. citro3d's material
-// arrays are in register order: blue, green, red.
-static void setup_diffuse_lights(void) {
-    const GxChannel* ch = &g_gx.chan[0];
-    GXColor m = g_gx.chan_mat[0], a = g_gx.chan_amb[0];
-    C3D_Material mtl = {
-        .diffuse = { color_f(m.b), color_f(m.g), color_f(m.r) },
-        .emission = { color_f(m.b) * color_f(a.b), color_f(m.g) * color_f(a.g), color_f(m.r) * color_f(a.r) },
-    };
-    C3D_LightEnvMaterial(&s_fog_env, &mtl);
-    C3D_LightEnvLut(&s_fog_env, GPU_LUT_D0, GPU_LUTINPUT_LN, true, NULL);
-    C3D_LightEnvLut(&s_fog_env, GPU_LUT_SP, GPU_LUTINPUT_SP, true, NULL);
-    int n = 0;
-    for (int i = 0; i < GX_NUM_LIGHTS - 1 && n < SPEC_LIGHTS; i++) {
-        if (!(ch->light_mask & (1 << i))) continue;
-        const GxLight* l = &g_gx.lights[i];
-        C3D_Light* pl = &s_spec_light[n];
-        float scale = 1.0f;
-        const C3D_LightLut* sp = NULL;
-        const C3D_LightLutDA* da = NULL;
+// One GX light into PICA light slot n of the environment. diffuse: a
+// channel 0 diffuse light (its colour into diffuse, positional, spot /
+// distance attenuation). Else a specular light (its colour into specular0;
+// with GX_AF_SPEC a directional light with the N.H spotlight LUT). The other
+// colour is zero, so diffuse and specular lights can share one environment:
+// the PICA sums the diffuse terms into the primary and the specular terms
+// into the secondary fragment colour.
+static void put_light(int n, const GxChannel* ch, const GxLight* l, bool diffuse) {
+    C3D_Light* pl = &s_spec_light[n];
+    float scale = 1.0f;
+    const C3D_LightLut* sp = NULL;
+    const C3D_LightLutDA* da = NULL;
+    if (!diffuse && ch->attn_fn == GX_AF_SPEC) {
+        float len = sqrtf(l->pos[0] * l->pos[0] + l->pos[1] * l->pos[1] + l->pos[2] * l->pos[2]);
+        float inv = len > 1e-6f ? 1.0f / len : 0.0f;
+        C3D_FVec dir = FVec4_New(l->pos[0] * inv, l->pos[1] * inv, l->pos[2] * inv, 0.0f);
+        C3D_LightPosition(pl, &dir);
+        sp = spec_sp_entry(SPEC_LUT_SPEC, l->a, l->k);
+    } else {
         C3D_FVec pos = FVec4_New(l->pos[0], l->pos[1], l->pos[2], 1.0f);
         C3D_LightPosition(pl, &pos);
         if (ch->attn_fn == GX_AF_SPOT) {
@@ -2940,24 +2841,159 @@ static void setup_diffuse_lights(void) {
                 scale = 1.0f / l->k[0];
             }
         }
-        C3D_LightDiffuse(pl, clamp1(color_f(l->color.r) * scale), clamp1(color_f(l->color.g) * scale),
-                         clamp1(color_f(l->color.b) * scale));
-        C3D_LightSpecular0(pl, 0.0f, 0.0f, 0.0f);
-        C3D_LightSpotEnable(pl, sp != NULL);
-        if (sp && (s_spec_sp_bound[n] != sp || s_spec_sp_gen[n] != spec_sp_gen(sp))) {
-            C3D_LightSpotLut(pl, (C3D_LightLut*)sp);
-            s_spec_sp_bound[n] = sp;
-            s_spec_sp_gen[n] = spec_sp_gen(sp);
-        }
-        C3D_LightDistAttnEnable(pl, da != NULL);
-        if (da && (s_spec_da_bound[n] != da || s_spec_da_gen[n] != spec_da_gen(da))) {
-            C3D_LightDistAttn(pl, (C3D_LightLutDA*)da);
-            s_spec_da_bound[n] = da;
-            s_spec_da_gen[n] = spec_da_gen(da);
-        }
-        C3D_LightEnable(pl, true);
-        n++;
     }
+    float r = clamp1(color_f(l->color.r) * scale), g = clamp1(color_f(l->color.g) * scale),
+          b = clamp1(color_f(l->color.b) * scale);
+    if (diffuse) {
+        C3D_LightDiffuse(pl, r, g, b);
+        C3D_LightSpecular0(pl, 0.0f, 0.0f, 0.0f);
+    } else {
+        C3D_LightSpecular0(pl, r, g, b);
+        C3D_LightDiffuse(pl, 0.0f, 0.0f, 0.0f);
+    }
+    C3D_LightSpotEnable(pl, sp != NULL);
+    if (sp && (s_spec_sp_bound[n] != sp || s_spec_sp_gen[n] != spec_sp_gen(sp))) {
+        C3D_LightSpotLut(pl, (C3D_LightLut*)sp);
+        s_spec_sp_bound[n] = sp;
+        s_spec_sp_gen[n] = spec_sp_gen(sp);
+    }
+    C3D_LightDistAttnEnable(pl, da != NULL);
+    if (da && (s_spec_da_bound[n] != da || s_spec_da_gen[n] != spec_da_gen(da))) {
+        C3D_LightDistAttn(pl, (C3D_LightLutDA*)da);
+        s_spec_da_bound[n] = da;
+        s_spec_da_gen[n] = spec_da_gen(da);
+    }
+    C3D_LightEnable(pl, true);
+}
+
+// A channel's lights into slots n.. (lights: how many GX lights to look at);
+// returns the next free slot
+static int put_channel_lights(int n, int chan, bool diffuse, int lights) {
+    const GxChannel* ch = &g_gx.chan[chan];
+    for (int i = 0; i < lights && n < SPEC_LIGHTS; i++) {
+        if (!(ch->light_mask & (1 << i))) continue;
+        put_light(n++, ch, &g_gx.lights[i], diffuse);
+    }
+    return n;
+}
+
+// Lights of channel 1 -> the specular lights (runs when the TEV program or the lights change).
+// chan 0: channel 0's lights instead (S3D_DBG_NOLIGHT=3 pricing only)
+static void setup_spec_lights_ch(int chan) {
+    const GxChannel* ch = &g_gx.chan[chan];
+    GXColor m = ch->mat_src == GX_SRC_REG ? g_gx.chan_mat[chan] : (GXColor){ 255, 255, 255, 255 };
+    C3D_Material mtl = {
+        .ambient = { 1.0f, 1.0f, 1.0f },
+        .specular0 = { color_f(m.r), color_f(m.g), color_f(m.b) },
+    };
+    C3D_LightEnvMaterial(&s_fog_env, &mtl);
+    C3D_LightEnvLut(&s_fog_env, GPU_LUT_D0, GPU_LUTINPUT_LN, true,
+                    ch->diff_fn != GX_DF_NONE ? &s_spec_d0 : NULL);
+    // The spotlight LUT input is shared by the environment; the attenuation
+    // function belongs to the channel, so every light agrees on it
+    C3D_LightEnvLut(&s_fog_env, GPU_LUT_SP, ch->attn_fn == GX_AF_SPEC ? GPU_LUTINPUT_NH : GPU_LUTINPUT_SP, true, NULL);
+    int n = put_channel_lights(0, chan, false, GX_NUM_LIGHTS);
+    for (; n < SPEC_LIGHTS; n++) C3D_LightEnable(&s_spec_light[n], false);
+}
+
+// Does channel 0 use a spotlight with an angle falloff (the SP LUT on input SP)?
+static bool ch0_angle_spots(void) {
+    const GxChannel* ch = &g_gx.chan[0];
+    if (ch->attn_fn != GX_AF_SPOT) return false;
+    for (int i = 0; i < GX_NUM_LIGHTS - 1; i++) {
+        if (!(ch->light_mask & (1 << i))) continue;
+        const GxLight* l = &g_gx.lights[i];
+        if (l->a[0] != 1.0f || l->a[1] != 0.0f || l->a[2] != 0.0f) return true;
+    }
+    return false;
+}
+
+// Per-pixel channel 0 (S3D_FRAG_CH0; perf loop 2026-12-20: priced at about
+// -2.4 ms of frame in the 3D hub, the vertex shader is the GPU's wall). Can
+// the current channel 0 go through fragment lighting? Register ambient (the
+// PICA's is per draw), clamped diffuse (the PICA's diffuse term is
+// max(L.N, 0)), no specular attenuation, unlit alpha (the vertex shader keeps
+// computing the alpha), and no fog light (it also feeds the primary color).
+// With channel 1 specular in the same environment (s_frag_spec) both
+// channels' lights must fit the SPEC_LIGHTS slots, and channel 0 must not
+// need the spotlight LUT on the input the specular N.H uses.
+// S3D_FRAG_CH0: 0 off, 1 register materials (default since the user's check),
+// 2 also vertex color materials (mode 2: one more combiner stage, see
+// gx_tev.c frag_rewrite). Returns the mode for the current channel 0.
+static int frag_ch0_mode(void) {
+    // Default 1: no visible change at the live hub (user check 2026-12-20)
+    static int on = 1;
+    CFG_LIVE(on, cfg_int("S3D_FRAG_CH0", 1));
+    if (!on || g_gx.num_chans < 1) return 0;
+    const GxChannel* cc = &g_gx.chan[0];
+    const GxChannel* ac = &g_gx.chan[2];
+    if (!cc->enable || !(cc->light_mask & 0x7F)) return 0;  // Unlit: nothing to move
+    if (cc->amb_src != GX_SRC_REG) { PROF_COUNT("gx.fragch0_no_ambvtx", 1); return 0; }
+    if (cc->diff_fn != GX_DF_CLAMP) {
+        PROF_COUNT("gx.fragch0_no_difffn", 1);
+        static int logged;
+        if (logged < 4) {
+            logged++;
+            LOG_INFO("gx", "fragch0: diff_fn %u attn_fn %u mask %02X mat_src %u amb_src %u | ch1 enable %u mask %02X attn %u",
+                     cc->diff_fn, cc->attn_fn, cc->light_mask, cc->mat_src, cc->amb_src, g_gx.chan[1].enable,
+                     g_gx.chan[1].light_mask, g_gx.chan[1].attn_fn);
+        }
+        return 0;
+    }
+    if (cc->attn_fn == GX_AF_SPEC) { PROF_COUNT("gx.fragch0_no_spec", 1); return 0; }
+    if (ac->enable && ac->light_mask) { PROF_COUNT("gx.fragch0_no_alphalit", 1); return 0; }
+    int lights = __builtin_popcount(cc->light_mask & 0x7F);
+    // Sharing the environment with channel 1 specular is mode 2 only (not
+    // looked at yet; v1, the default, kept the two apart)
+    if (s_frag_spec && on < 2) { PROF_COUNT("gx.fragch0_no_withspec", 1); return 0; }
+    if (s_frag_spec) {
+        lights += __builtin_popcount(g_gx.chan[1].light_mask);
+        if (g_gx.chan[1].attn_fn == GX_AF_SPEC && ch0_angle_spots()) {
+            PROF_COUNT("gx.fragch0_no_spotlut", 1);
+            return 0;
+        }
+    }
+    if (lights > SPEC_LIGHTS) { PROF_COUNT("gx.fragch0_no_lights", 1); return 0; }
+    if (s_fog_on && s_fog_frag && g_gx.pixel.fog_type != GX_FOG_NONE) { PROF_COUNT("gx.fragch0_no_fog", 1); return 0; }
+    if (cc->mat_src != GX_SRC_REG) {
+        if (on < 2) { PROF_COUNT("gx.fragch0_no_matvtx", 1); return 0; }
+        return 2;
+    }
+    return 1;
+}
+
+// Channel 0's lights as diffuse fragment lights: primary color =
+// emission + sum(diffuse_i * max(L.N, 0) * spot_i * dist_i), with the
+// material in the PICA material (citro3d multiplies it into each light):
+// emission = mat * amb, diffuse = mat. GX clamps (amb + sum) before the
+// material, the PICA the whole sum after it, so only over-bright light
+// sums (> 1) come out brighter than on the GameCube. citro3d's material
+// arrays are in register order: blue, green, red. white (mode 2): the
+// combiners multiply by the material (the vertex color), so the PICA
+// computes clamp(amb + lights) exactly as GX does. spec: channel 1's
+// specular lights join the same environment (into the secondary color, set
+// up as setup_spec_lights_ch does).
+static void setup_diffuse_lights(bool white, bool spec) {
+    GXColor m = white ? (GXColor){ 255, 255, 255, 255 } : g_gx.chan_mat[0], a = g_gx.chan_amb[0];
+    C3D_Material mtl = {
+        .diffuse = { color_f(m.b), color_f(m.g), color_f(m.r) },
+        .emission = { color_f(m.b) * color_f(a.b), color_f(m.g) * color_f(a.g), color_f(m.r) * color_f(a.r) },
+    };
+    const GxChannel* c1 = &g_gx.chan[1];
+    if (spec) {
+        GXColor m1 = c1->mat_src == GX_SRC_REG ? g_gx.chan_mat[1] : (GXColor){ 255, 255, 255, 255 };
+        // The same order as setup_spec_lights_ch, so the specular looks as before
+        mtl.specular0[0] = color_f(m1.r);
+        mtl.specular0[1] = color_f(m1.g);
+        mtl.specular0[2] = color_f(m1.b);
+    }
+    C3D_LightEnvMaterial(&s_fog_env, &mtl);
+    C3D_LightEnvLut(&s_fog_env, GPU_LUT_D0, GPU_LUTINPUT_LN, true,
+                    spec && c1->diff_fn != GX_DF_NONE ? &s_spec_d0 : NULL);
+    C3D_LightEnvLut(&s_fog_env, GPU_LUT_SP, spec && c1->attn_fn == GX_AF_SPEC ? GPU_LUTINPUT_NH : GPU_LUTINPUT_SP,
+                    true, NULL);
+    int n = put_channel_lights(0, 0, true, GX_NUM_LIGHTS - 1);
+    if (spec) n = put_channel_lights(n, 1, false, GX_NUM_LIGHTS);
     for (; n < SPEC_LIGHTS; n++) C3D_LightEnable(&s_spec_light[n], false);
 }
 
@@ -2971,13 +3007,15 @@ static void disable_spec_lights(void) {
 // Binds the fog / specular light environment after apply_fog decided on the fog light
 static void apply_light_env(bool lights_changed) {
     static bool s_spec_on;
-    static int s_spec_mode = -1;  // 0 channel 1 specular, 1 channel 0 as specular (pricing), 2 channel 0 diffuse
+    // 0 ch1 specular, 1 ch0 as specular (pricing), 2/3 ch0 diffuse (3: white
+    // material), +2 with ch1 specular in the same environment
+    static int s_spec_mode = -1;
     bool want = s_frag_spec || s_dbg_fraglit || s_frag_pri;
-    int mode = s_frag_pri ? 2 : s_dbg_fraglit ? 1 : 0;
+    int mode = s_frag_pri ? (s_frag_pri == 2 ? 3 : 2) + (s_frag_spec ? 2 : 0) : s_dbg_fraglit ? 1 : 0;
     if (want) {
         if (!s_spec_ready) spec_env_init();
         if (lights_changed || !s_spec_on || mode != s_spec_mode) {
-            if (mode == 2) setup_diffuse_lights();
+            if (mode >= 2) setup_diffuse_lights(mode == 3 || mode == 5, mode >= 4);
             else setup_spec_lights_ch(mode == 1 ? 0 : 1);
         }
         s_spec_on = true;
@@ -3727,7 +3765,11 @@ static void upload_lighting(void) {
     if (!active) return;
 
     set_unif_color(s_loc_matreg, g_gx.chan_mat[n]);
-    set_unif_color(s_loc_ambreg, g_gx.chan_amb[n]);
+    // Mode 2: the vertex shader outputs the material (ambient 1, no lights);
+    // the fragment lighting supplies clamp(amb + lights). The alpha keeps its ambient
+    GXColor amb = g_gx.chan_amb[n];
+    if (s_frag_pri == 2) amb.r = amb.g = amb.b = 255;
+    set_unif_color(s_loc_ambreg, amb);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_chansel, cc->mat_src == GX_SRC_VTX, ac->mat_src == GX_SRC_VTX,
                   cc->amb_src == GX_SRC_VTX, ac->amb_src == GX_SRC_VTX);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_litsel, cc->enable, ac->enable, 0.0f, 0.0f);
@@ -3736,6 +3778,14 @@ static void upload_lighting(void) {
     // lights; it still yields the material (and the alpha, unlit there)
     u8 cmask = cc->enable && !s_frag_pri ? cc->light_mask : 0;
     if (s_frag_pri) PROF_COUNT("gx.fragch0_draws", 1);
+    if (s_frag_pri == 2) PROF_COUNT("gx.fragch0_vtxmat", 1);
+    // Why a lit channel still runs its lights per vertex (diagnostic)
+    if (!s_frag_pri && cmask) {
+        if (s_frag_spec) PROF_COUNT("gx.vlight_why_spec", 1);
+        else if (n != 0) PROF_COUNT("gx.vlight_why_ch1", 1);
+        else if (frag_ch0_mode() == 0) PROF_COUNT("gx.vlight_why_mode0", 1);
+        else PROF_COUNT("gx.vlight_why_undecided", 1);
+    }
     u8 amask = ac->enable ? ac->light_mask : 0;
     // The stereo close-up clamp shares one float uniform with the lights
     // (default.v.pica: lightpos[7], STEREO_PLAN.md), so an 8th game light has
@@ -4508,11 +4558,24 @@ const GxUnitMap* gx_render_prepare(void) {
             s_tev_nout = gx_tev_apply(&s_map);
             dirty |= GX_DIRTY_TEV | GX_DIRTY_LIGHT;
         }
-        bool fp = !fs && s_light_chan == 0 && frag_ch0_ok();
-        if (fp != s_frag_pri) {
+        int fp = s_light_chan == 0 ? frag_ch0_mode() : 0;
+        // (also when mode 2 stays but the program just rebuilt above does not fit)
+        if (fp != s_frag_pri || (fp == 2 && !gx_tev_frag_primary_ok())) {
+            // Mode 2 changes the stage list (an inserted stage): the unit map
+            // follows it. If its program does not compile exactly (no free
+            // register, more than six PICA stages), stay per vertex
+            bool restage = fp == 2 || s_frag_pri == 2;
             s_frag_pri = fp;
             gx_tev_set_frag_primary(fp);
+            if (restage) gx_tev_build_unit_map(&s_map);
             s_tev_nout = gx_tev_apply(&s_map);
+            if (fp == 2 && !gx_tev_frag_primary_ok()) {
+                PROF_COUNT("gx.fragch0_no_fit", 1);
+                s_frag_pri = 0;
+                gx_tev_set_frag_primary(0);
+                gx_tev_build_unit_map(&s_map);
+                s_tev_nout = gx_tev_apply(&s_map);
+            }
             dirty |= GX_DIRTY_TEV | GX_DIRTY_LIGHT;
         }
     }

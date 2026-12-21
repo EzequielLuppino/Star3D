@@ -412,16 +412,25 @@ static bool s_frag_sec;
 
 void gx_tev_set_frag_secondary(bool on) { s_frag_sec = on; }
 
-// Channel 0 color as the PICA primary fragment color (per-pixel lighting,
-// S3D_FRAG_CH0, gx_render.c): with it set, stages on COLOR0 / COLOR0A0 read
-// GPU_FRAGMENT_PRIMARY_COLOR for the color; the alpha stays the vertex
-// shader's (channel 0 alpha, computed there with no lights)
-static bool s_frag_pri;
+// Channel 0 color from fragment lighting (per-pixel lighting, S3D_FRAG_CH0,
+// gx_render.c). Mode 1: stages on COLOR0 / COLOR0A0 read
+// GPU_FRAGMENT_PRIMARY_COLOR for the color (the material is in the PICA
+// material). Mode 2 (vertex color material): prepare_program inserts a
+// stage that writes vertex color * fragment primary into a GX register the
+// program does not use, and those stages read that register instead
+// (frag_rewrite). The alpha stays the vertex shader's in both.
+static int s_frag_pri;
+static bool s_frag_rewrite_ok;  // Mode 2: the rewrite fit (see gx_tev_frag_primary_ok)
+static u8 s_last_fallback;      // TEV_FB_* of the program applied last
 
-void gx_tev_set_frag_primary(bool on) { s_frag_pri = on; }
+void gx_tev_set_frag_primary(int mode) { s_frag_pri = mode; }
+bool gx_tev_frag_primary_ok(void) { return s_frag_pri != 2 || (s_frag_rewrite_ok && !s_last_fallback); }
 
 // The program variant bits the cache key carries
 static u8 frag_bits(void) { return (u8)(s_frag_sec | (s_frag_pri << 1)); }
+
+// Pseudo color argument for the inserted mode 2 stage: the fragment primary color
+#define GX_CC_FRAGPRI 0x10
 
 bool gx_tev_reads_ch1_color(void) {
     for (int s = 0; s < gx_stage_count(); s++) {
@@ -457,9 +466,7 @@ static int stage_movie_plane(const tev_stage_t* st) {
 // one sampling Y, then stages combining the partial sums, the last of which
 // writes PREV. With build-time RGB frames bound on the Y plane, that block
 // becomes one stage: PREV.rgb = texture, alpha kept from before the block.
-static void prepare_program(void) {
-    s_cur = s_stages;
-    s_cur_n = gx_stage_count();
+static void prepare_movie(void) {
     if (!movie_active()) return;
 
     int first = -1, ystage = -1;
@@ -498,6 +505,76 @@ static void prepare_program(void) {
     s_cur = s_rewritten;
     s_cur_n = n;
     PROF_COUNT("tev.movie_rewrites", 1);
+}
+
+static bool stage_on_ch0(const tev_stage_t* st) {
+    return st->channel == GX_COLOR0 || st->channel == GX_COLOR0A0;
+}
+
+// Mode 2 rewrite (see s_frag_pri): needs a GX register the program never
+// reads or writes, identity ras swaps on the stages it changes, and room
+// for one more stage. s_frag_rewrite_ok says whether it was done.
+static tev_stage_t s_frag_stages[GX_MAX_TEVSTAGE];
+static void frag_rewrite(void) {
+    s_frag_rewrite_ok = false;
+    if (s_cur_n + 1 > GX_MAX_TEVSTAGE) return;
+    bool used[GX_MAX_TEVREG] = { true };  // PREV is never free
+    bool any = false;
+    for (int s = 0; s < s_cur_n; s++) {
+        const tev_stage_t* st = &s_cur[s];
+        used[st->color_reg & 3] = used[st->alpha_reg & 3] = true;
+        for (int i = 0; i < 4; i++) {
+            u8 c = st->color_in[i], a = st->alpha_in[i];
+            if (c <= GX_CC_A2) used[c / 2] = true;
+            if (a <= GX_CA_A2) used[a] = true;
+            if (c == GX_CC_RASC && stage_on_ch0(st)) {
+                any = true;
+                const u8* t = s_swap_tables[st->ras_swap & 3];
+                if (t[0] != 0 || t[1] != 1 || t[2] != 2) return;  // A swizzled ras color: keep per vertex
+            }
+        }
+    }
+    if (!any) return;
+    int k = -1;
+    for (int r = GX_TEVREG2; r >= GX_TEVREG0 && k < 0; r--)
+        if (!used[r]) k = r;
+    if (k < 0) {
+        PROF_COUNT("tev.fragpri_no_reg", 1);
+        return;
+    }
+    tev_stage_t* out = s_frag_stages;
+    tev_stage_t st;
+    memset(&st, 0, sizeof(st));
+    // reg k = vertex color (the material) * fragment primary (clamp(amb + lights))
+    static const u8 cin[4] = { GX_CC_ZERO, GX_CC_FRAGPRI, GX_CC_RASC, GX_CC_ZERO };
+    memcpy(st.color_in, cin, 4);
+    st.alpha_in[0] = st.alpha_in[1] = st.alpha_in[2] = st.alpha_in[3] = GX_CA_ZERO;
+    st.color_op = st.alpha_op = GX_TEV_ADD;
+    st.color_bias = st.alpha_bias = GX_TB_ZERO;
+    st.color_scale = st.alpha_scale = GX_CS_SCALE_1;
+    st.color_reg = st.alpha_reg = (u8)k;
+    st.texcoord = GX_TEXCOORD_NULL;
+    st.texmap = GX_TEXMAP_NULL;
+    st.channel = GX_COLOR0A0;
+    out[0] = st;
+    for (int s = 0; s < s_cur_n; s++) {
+        tev_stage_t t = s_cur[s];
+        if (stage_on_ch0(&t))
+            for (int i = 0; i < 4; i++)
+                if (t.color_in[i] == GX_CC_RASC) t.color_in[i] = (u8)(2 * k);  // GX_CC_C0 + 2 * (k - 1)
+        out[s + 1] = t;
+    }
+    s_cur = s_frag_stages;
+    s_cur_n++;
+    s_frag_rewrite_ok = true;
+    PROF_COUNT("tev.fragpri_rewrites", 1);
+}
+
+static void prepare_program(void) {
+    s_cur = s_stages;
+    s_cur_n = gx_stage_count();
+    prepare_movie();
+    if (s_frag_pri == 2) frag_rewrite();
 }
 
 // The unit map depends on the bound textures, not only on TEV state: the
@@ -925,6 +1002,7 @@ static Val decode_color_arg_raw(u8 arg, const stage_ctx_t* ctx) {
         case GX_CC_RASA:
             if (ctx->bump) return val_src(V_TEX, ctx->bump, ctx->bump_cop);
             return ctx->ras_zero ? val_kind(V_ZERO) : val_src(V_RAS, 0, GPU_TEVOP_RGB_SRC_ALPHA);
+        case GX_CC_FRAGPRI: return val_src(V_RAS, GPU_FRAGMENT_PRIMARY_COLOR, GPU_TEVOP_RGB_SRC_COLOR);
         case GX_CC_ONE:   return val_kind(V_ONE);
         case GX_CC_HALF:  return val_const(GPU_TEVOP_RGB_SRC_COLOR, (GXColor){ 128, 128, 128, 128 });
         case GX_CC_KONST: return konst_value(GPU_TEVOP_RGB_SRC_COLOR, ctx->kcsel, false);
@@ -1466,7 +1544,7 @@ static void compile(Compiler* c, const GxUnitMap* map, bool allow_two) {
         bool on1 = st->channel == GX_COLOR1 || st->channel == GX_ALPHA1 || st->channel == GX_COLOR1A1;
         ctx.ras_zero = st->channel == GX_COLOR_ZERO || st->channel == GX_COLOR_NULL || on1 != ch1;
         ctx.ras_sec = s_frag_sec && on1 && !ch1;
-        ctx.ras_pri = s_frag_pri && !on1 && !ch1 && !ctx.ras_zero;
+        ctx.ras_pri = s_frag_pri == 1 && !on1 && !ch1 && !ctx.ras_zero;
         Val cin[4], ain[4];
         for (int i = 0; i < 4; i++) {
             cin[i] = decode_color_arg(st->color_in[i], &ctx);
@@ -1983,7 +2061,7 @@ static bool s_applied_rewritten;
 static bool movie_stages_unchanged(void) {
     if (!movie_active()) return true;
     if (s_applied_rewritten) return false;
-    for (int s = 0; s < s_cur_n; s++)
+    for (int s = 0; s < gx_stage_count(); s++)
         if (stage_uses_texture(&s_stages[s]) && stage_movie_plane(&s_stages[s]) != MOVIE_PLANE_NONE) return false;
     return true;
 }
@@ -2066,6 +2144,7 @@ u8 gx_tev_apply(const GxUnitMap* map) {
     s_apply_kept = false;
     u8 nout, buf_mask[2], fallback;
     const C3D_TexEnv* env = get_program(map, &nout, buf_mask, &fallback);
+    s_last_fallback = fallback;
     s_applied_entry = tint ? NULL : s_last_entry;
     s_applied_entry_hash = s_last_entry_hash;
     static C3D_TexEnv s_tint_env[GX_PICA_TEV_STAGES];

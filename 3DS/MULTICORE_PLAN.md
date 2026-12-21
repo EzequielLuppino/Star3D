@@ -4982,3 +4982,26 @@ Covering vertex-colour materials needs the combiners to multiply the
 fragment primary by the vertex colour (an extra stage, carried through the
 translator's buffer logic as a held register); with the PICA material white
 that also makes the clamp exact (primary = clamp(amb + sum), times mat).
+
+### Per-pixel channel 0, mode 2 (S3D_FRAG_CH0=2, not default; builds A30347D3..2A7FA062)
+
+- Vertex color materials: gx_tev.c frag_rewrite inserts a stage writing
+  vertex color * fragment primary into a free GX register and points the
+  channel 0 RASC reads at it; the PICA material is white and the vertex
+  shader outputs the material (ambient forced to 1), so the clamp is exact
+  (clamp(amb + lights) * mat). No free register, a swizzled ras color or an
+  inexact compile -> per vertex (gx.fragch0_no_fit, tev.fragpri_no_reg).
+- Channel 0 diffuse can share the environment with channel 1 specular
+  (put_light / put_channel_lights: diffuse lights and specular lights in one
+  set, the PICA sums them into primary and secondary).
+- Coverage at the 3D hub: lit indices x lights 55164 (off) -> 36132 (1) ->
+  35556 (2). The rest is two draws a frame whose channel 0 is itself a
+  specular highlight (diff_fn NONE, attn_fn SPEC, lights 0-1) next to a
+  specular channel 1 (attn SPEC, lights 3-4): Fox's shading, by the look.
+  The PICA computes N.H terms only into the secondary color, which channel 1
+  holds, and its primary always carries max(L.N, 0): not expressible
+  exactly, so they stay per vertex. This is the end of the per-pixel lever
+  at the hub.
+- Bench (this boot's VRAM split differs: GPU p3d ~32, ppf ~5.4):
+  S3D_FRAG_CH0 0 / 1 / 2 = frame 40.81 / 40.26 / 40.07 ms, GPU 31.98 /
+  31.31 / 31.02. Mode 2 stays opt-in (not looked at; +0.2 ms).
