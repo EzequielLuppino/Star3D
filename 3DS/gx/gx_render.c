@@ -684,6 +684,15 @@ static u32 s_far_frame;
 static bool s_far_used, s_far_done;
 static void far_clear(void);
 
+// Render captures and the layer froze the console twice (2026-12-20): the
+// layer sits out from the request until the capture's passes are over, and
+// ten frames after
+static bool far_capture_quiet(void) {
+    static u32 until;
+    if (gx_capture_busy()) until = s_frame_number + 10;
+    return (s32)(s_frame_number - until) < 0;
+}
+
 static bool far_layer_draw(u32 count, const void* indices) {
     if (s_far_frame != s_frame_number) {
         s_far_frame = s_frame_number;
@@ -691,7 +700,7 @@ static bool far_layer_draw(u32 count, const void* indices) {
     }
     bool far = s_far_dist > 0 && !s_far_done && !s_raw_draw && s_eye_stereo[0][0] != 0.0f &&
                g_gx_draw_w > (float)s_far_dist && g_gx.pixel.blend_mode == GX_BM_NONE && g_gx.pixel.z_update &&
-               !s_eye_rebind && gx_capture_mode() == GX_CAP_NONE;  // The capture's override passes draw as usual
+               !s_eye_rebind && !far_capture_quiet();
     bool bound = gx_far_layer_bound();
     if (!far) {
         if (bound) {
@@ -708,8 +717,10 @@ static bool far_layer_draw(u32 count, const void* indices) {
         }
         PROF_COUNT("gx.far_layer_binds", 1);
     }
-    C3D_SetViewport(0, 0, 240, 400);
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0], s_scissor[1], s_scissor[2], s_scissor[3]);
+    int sc = gx_far_layer_scale();
+    C3D_SetViewport(0, 0, 240 / sc, 400 / sc);
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0] / sc, s_scissor[1] / sc, (s_scissor[2] + sc - 1) / sc,
+                   (s_scissor[3] + sc - 1) / sc);
     if (memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], s_eye_proj[0].r, sizeof(C3D_Mtx)))
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[0]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[0][0], s_eye_stereo[0][1], s_eye_stereo[0][2],
@@ -4942,8 +4953,8 @@ static void far_quad_shader(void) {
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 }
 
-static void far_draw_quad(const GxOutVertex* batch, const u16* idx, int vy) {
-    C3D_SetViewport(0, vy, 240, 400);
+static void far_draw_quad(const GxOutVertex* batch, const u16* idx, int vy, int sc) {
+    C3D_SetViewport(0, vy, 240 / sc, 400 / sc);
     set_vsrc(VS_STD, batch, NULL);
     apply_vsrc();
     prune_state();
@@ -4981,7 +4992,7 @@ static void far_clear(void) {
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
     C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0xFF);
     C3D_StencilOp(GPU_STENCIL_REPLACE, GPU_STENCIL_REPLACE, GPU_STENCIL_REPLACE);
-    far_draw_quad(&s_vbuf[s_batch_vstart], idx, 0);
+    far_draw_quad(&s_vbuf[s_batch_vstart], idx, 0, gx_far_layer_scale());
     far_restore();
     PROF_COUNT("gx.far_layer_clears", 1);
 }
@@ -5013,7 +5024,8 @@ void gx_far_composite(void) {
     float z = (float)(g_gx.clear_z & 0xFFFFFF) / 16777215.0f - 1.0f;
     if (z > -1.0f / 65536.0f) z = -1.0f / 65536.0f;
     z -= 1.0f / 65536.0f;
-    float u1 = 240.0f / 256.0f, v1 = 400.0f / 512.0f;
+    int sc = gx_far_layer_scale();
+    float u1 = 240.0f / 256.0f, v1 = 400.0f / 512.0f;  // The same fractions at half resolution (120/128, 200/256)
     float va = flipv ? 1.0f : 0.0f, vb = flipv ? 1.0f - v1 : v1;
     // Eye 1: the far parallax (beyond twice the layer distance) between the eyes
     float w = 2.0f * (float)s_far_dist;
@@ -5025,7 +5037,9 @@ void gx_far_composite(void) {
     far_quad_shader();
     C3D_Tex dtex = *tex;
     dtex.data = depth;
-    C3D_TexSetFilter(tex, GPU_NEAREST, GPU_NEAREST);
+    dtex.fmt = GPU_RGBA8;  // D24S8 read as RGBA8 (stencil = R), whatever the colour format
+    dtex.size = (size_t)dtex.width * dtex.height * 4;
+    C3D_TexSetFilter(tex, sc > 1 ? GPU_LINEAR : GPU_NEAREST, sc > 1 ? GPU_LINEAR : GPU_NEAREST);
     C3D_TexSetFilter(&dtex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     C3D_TexSetWrap(&dtex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -5045,8 +5059,8 @@ void gx_far_composite(void) {
     C3D_AlphaTest(true, GPU_GREATER, 0);
     C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
     const GxOutVertex* batch = &s_vbuf[s_batch_vstart];
-    far_draw_quad(batch, idx, s_eye_y[0]);
-    far_draw_quad(batch, idx + 6, s_eye_y[1]);
+    far_draw_quad(batch, idx, s_eye_y[0], 1);
+    far_draw_quad(batch, idx + 6, s_eye_y[1], 1);
     far_restore();
     PROF_COUNT("gx.far_layer_composites", 1);
 }

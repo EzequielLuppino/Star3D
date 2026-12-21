@@ -1099,6 +1099,7 @@ bool gx_offscreen_active(void) {
 static C3D_Tex far_tex;
 static C3D_RenderTarget* far_target;
 static bool far_failed;
+static int far_scale = 1;  // S3D_FAR_LAYER_HALF: 2 = the layer at half resolution (128x256 target)
 
 C3D_Tex* gx_far_layer_tex(void) { return far_target ? &far_tex : NULL; }
 void* gx_far_layer_depth(void) { return far_target ? far_target->frameBuf.depthBuf : NULL; }
@@ -1106,18 +1107,27 @@ void* gx_far_layer_depth(void) { return far_target ? far_target->frameBuf.depthB
 // Made at boot when env.txt sets S3D_FAR_LAYER (later the display list
 // cache's VRAM mirror and the copy textures have taken the VRAM), else on
 // first use if there is room
+// VRAM: 256x512 RGBA8 + D24S8 is 1 MB, which pushes the 640x480 screen
+// copies out of VRAM (+2.7 ms of transfers at the 3D hub). Boot-time
+// options: S3D_FAR_LAYER_FMT=1 RGB565 colour (-256 KB), S3D_FAR_LAYER_HALF=1
+// half resolution (128x256: 256 KB in all with RGBA8)
 void gx_far_layer_create(void) {
     if (far_target || far_failed) return;
-    if (C3D_TexInitVRAM(&far_tex, 256, 512, GPU_RGBA8))
+    far_scale = cfg_bool("S3D_FAR_LAYER_HALF", false) ? 2 : 1;
+    GPU_TEXCOLOR fmt = cfg_int("S3D_FAR_LAYER_FMT", 0) == 1 ? GPU_RGB565 : GPU_RGBA8;
+    int w = 256 / far_scale, h = 512 / far_scale;
+    if (C3D_TexInitVRAM(&far_tex, w, h, fmt))
         far_target = C3D_RenderTargetCreateFromTex(&far_tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
     if (!far_target) {
         far_failed = true;
         if (far_tex.data) C3D_TexDelete(&far_tex);
-        LOG_WARN("gx", "far layer: no VRAM for the 256x512 target");
+        LOG_WARN("gx", "far layer: no VRAM for the %dx%d target", w, h);
     } else {
-        LOG_INFO("gx", "far layer ready (256x512 RGBA8 + D24S8)");
+        LOG_INFO("gx", "far layer ready (%dx%d %s + D24S8)", w, h, fmt == GPU_RGB565 ? "RGB565" : "RGBA8");
     }
 }
+
+int gx_far_layer_scale(void) { return far_scale; }
 
 // Is the far layer the target being drawn on now?
 bool gx_far_layer_bound(void) {

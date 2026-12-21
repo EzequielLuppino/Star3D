@@ -31,6 +31,7 @@ static char s_dir[96];
 static FILE* s_states;
 
 void gx_capture_request(void) { s_requested = true; }
+bool gx_capture_busy(void) { return s_requested || g_gx_cap_mode != GX_CAP_NONE; }
 const char* gx_capture_dir(void) { return s_dir; }
 
 // --- Capture writer thread -----------------------------------------------------

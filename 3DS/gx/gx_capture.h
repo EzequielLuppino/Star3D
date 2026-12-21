@@ -25,6 +25,7 @@ static inline int gx_capture_mode(void) { return g_gx_cap_mode; }
 static inline bool gx_capture_replaces(void) { return g_gx_cap_mode != GX_CAP_NONE && g_gx_cap_mode != GX_CAP_TINT; }
 
 void gx_capture_request(void);
+bool gx_capture_busy(void);  // A capture is requested or its passes are running
 // Folder of the capture being written ("" before the first)
 const char* gx_capture_dir(void);
 // Frame begin, after the GPU finished the previous frame: writes what that

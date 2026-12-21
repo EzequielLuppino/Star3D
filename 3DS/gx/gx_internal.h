@@ -582,6 +582,7 @@ void* gx_far_layer_depth(void);
 bool gx_far_layer_bound(void);
 bool gx_far_layer_bind(bool on);
 void gx_far_layer_create(void);
+int gx_far_layer_scale(void);  // 1 full, 2 half resolution
 void gx_far_composite(void);        // Mode 2: the rewrite fit and the program compiled exactly
 bool gx_tev_reads_ch1_color(void);
 

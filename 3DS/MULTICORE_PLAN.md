@@ -5057,3 +5057,43 @@ Testing switches: S3D_FAR_LAYER_FLIPV, _SCH, _AXIS, _SIGN (defaults right).
 - Open for a full build: the VRAM cost (reservation vs the mirror), the
   right eye's edge strip, depth readers (the 640x480 depth copy) seeing no
   far depth, more spots than the hub.
+
+### Far layer VRAM cost (2026-12-20, build EF58C94A)
+
+Two boots, frozen 3D hub, layer off: no reservation 41.17 ms (ppf 3.04),
+reserved 256x512 RGBA8 43.90 (ppf 6.41): the reservation pushes screen copy
+textures out of VRAM (no contiguous room: targets + the 640x480 copies,
+left/right/depth ~1.9 MB + pending offscreen targets + the layer exceed 6 MB).
+Boot-time options added: S3D_FAR_LAYER_FMT=1 (RGB565 colour),
+S3D_FAR_LAYER_HALF=1 (128x256 layer, bilinear in the composite). One boot
+each, `bench 90 4 S3D_FAR_LAYER 0 800`:
+
+| layer | off: frame / ppf | on: frame / GPU / ppf |
+|---|---|---|
+| 256x512 RGBA8 | 43.90 / 6.41 | 39.30 / 28.53 / 7.26 |
+| 256x512 RGB565 | 42.98 / 6.64 | 39.21 / 28.52 / 7.29 |
+| 128x256 RGBA8 | 42.31 / 4.86 | 35.18 / 25.97 / 5.95 |
+| 128x256 RGB565 | 41.56 / 4.91 | 34.96 / 25.70 / 5.94 |
+
+ppf also varies between boots without any layer (3.0-5.4 seen today), so
+compare the "on" column with ~40-41 ms (no layer). Half resolution: ~-5..6
+ms (it also quarters the far draws' pixels). Rejected by the user live:
+the half-resolution distance "looks very blocky and wrong" (bilinear colour,
+nearest-sampled stencil coverage: 2x2 steps on far silhouettes).
+
+**Room made by dropping the right-eye copy (one boot, build EF58C94A):**
+S3D_FAR_LAYER=800 + S3D_FAR_LAYER_FMT=1 (256x512 RGB565) + S3D_COPY_RIGHT=0:
+the screen copies stay in VRAM (ppf 2.34 / 2.63). Layer off / on: frame
+39.58 / 35.16 ms, GPU 33.34 / 28.96. Against a normal boot (~41.2): -6 ms,
+~1.6 from the dropped right-eye copy, ~4.4 from the layer. User, live:
+"mostly fine", but a small black square on top of the store. Shadows are
+off in 3D (stereo profile), so it is most likely a far translucent draw
+(transparent map layers / effects come after the composite) no longer
+hidden by the far opaque geometry in front of it: the eyes get the layer's
+colour but no far depth. Fix candidates: draw the far translucent draws
+into the layer too and composite those pixels a second time (stencil 2).
+
+**Captures froze the console again** with the layer (the capture of frame N
+took 10.9 s, the game stopped ~0.5 s later). The layer now sits out from a
+capture request until its passes are over plus ten frames
+(gx_capture_busy, far_capture_quiet).
