@@ -35,8 +35,8 @@
 // GX command queue entries the copies of one frame may use. Was 24 when
 // citro3d's own 32-entry queue was in use; gx_c3d_queue.c's queue has 256
 // entries (48 kept free before a frame or split adds more). At the 3D hub 24
-// skipped the 640x480 reflection copy every frame (gx.copytex_over_budget,
-// "kept stale"; perf loop 2026-12-20), so 64
+// skipped the 640x480 depth copy (fmt 0x11, the frame's last copy) every
+// frame (gx.copytex_over_budget, "kept stale"; perf loop 2026-12-20), so 64
 #define QUEUE_BUDGET      64
 
 
@@ -106,8 +106,12 @@ static int s_right_full = -1;
 // Over budget, the right eye falls back to the left copy.
 static bool right_eye_wanted(u16 W, u16 H, bool* eyes, u8** r_color, u8** r_depth) {
     CFG_LIVE(s_right_full, cfg_bool("S3D_COPY_RIGHT_FULL", true) ? 1 : 0);
+    // S3D_COPY_RIGHT=0 (live): no right-eye copies at all, the right eye
+    // samples the left eye's (perf loop: prices the right-eye copies)
+    static int right_on = 1;
+    CFG_LIVE(right_on, cfg_int("S3D_COPY_RIGHT", 1));
     *eyes = gx_right_eye_buffers(r_color, r_depth);
-    return *eyes && ((W >= 640 && H >= 480) || !s_right_full);
+    return right_on && *eyes && ((W >= 640 && H >= 480) || !s_right_full);
 }
 
 // A copy texture may be in use by GPU work of this frame or (pipelined) the
@@ -478,6 +482,31 @@ void GXCopyTex(void* dest, GXBool clear) {
     if (r1 > fb_h) r1 = fb_h;
     u32 cols = c1 > c0 ? c1 - c0 : 0, rows = r1 > r0 ? r1 - r0 : 0;
     if (cols < 8 || rows < 8) goto do_clear;
+
+    // Pricing aids (testing, live; perf loop 2026-12-20): S3D_DBG_COPY_LIST=1
+    // logs every copy of one frame in 300; S3D_DBG_COPY_SKIP=k skips the k-th
+    // copy of each frame (1-based; its texture keeps its last contents)
+    {
+        static u32 idx_frame, idx;
+        static int list_on, skip_k;
+        CFG_LIVE(list_on, cfg_int("S3D_DBG_COPY_LIST", 0));
+        CFG_LIVE(skip_k, cfg_int("S3D_DBG_COPY_SKIP", 0));
+        if (idx_frame != s_frame) {
+            idx_frame = s_frame;
+            idx = 0;
+        }
+        idx++;
+        if (list_on && s_frame % 300 == 0)
+            LOG_INFO("gx", "copy #%lu: dest %p %lux%lu at %lu,%lu fmt 0x%X%s, fb %lux%lu, queue %d", (unsigned long)idx,
+                     dest, (unsigned long)W, (unsigned long)H, (unsigned long)L, (unsigned long)T, s_dst_fmt,
+                     depth ? " depth" : "", (unsigned long)cols, (unsigned long)rows, s_queue_used);
+        if (skip_k > 0 && (u32)skip_k == idx) {
+            GxCopyTex* se = (GxCopyTex*)gx_copytex_find(dest);
+            if (se) se->last_frame = s_frame;  // Stays bound with its last contents (as when over budget)
+            PROF_COUNT("gx.copytex_dbg_skipped", 1);
+            goto do_clear;
+        }
+    }
 
     gx_render_flush();
     bool split = gx_render_has_drawn();

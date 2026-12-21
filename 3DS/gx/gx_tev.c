@@ -412,6 +412,17 @@ static bool s_frag_sec;
 
 void gx_tev_set_frag_secondary(bool on) { s_frag_sec = on; }
 
+// Channel 0 color as the PICA primary fragment color (per-pixel lighting,
+// S3D_FRAG_CH0, gx_render.c): with it set, stages on COLOR0 / COLOR0A0 read
+// GPU_FRAGMENT_PRIMARY_COLOR for the color; the alpha stays the vertex
+// shader's (channel 0 alpha, computed there with no lights)
+static bool s_frag_pri;
+
+void gx_tev_set_frag_primary(bool on) { s_frag_pri = on; }
+
+// The program variant bits the cache key carries
+static u8 frag_bits(void) { return (u8)(s_frag_sec | (s_frag_pri << 1)); }
+
 bool gx_tev_reads_ch1_color(void) {
     for (int s = 0; s < gx_stage_count(); s++) {
         const tev_stage_t* st = &s_stages[s];
@@ -887,6 +898,7 @@ typedef struct {
     u8 kcsel, kasel;
     u8 ras_swap, tex_swap;
     u8 bump_cop;  // The bump component as a colour operand (colour RASA); last: positional initializers
+    bool ras_pri; // Rasterized color is channel 0 from fragment lighting (set after the initializer)
 } stage_ctx_t;
 
 static Val with_swap(Val v, const stage_ctx_t* ctx) {
@@ -907,7 +919,8 @@ static Val decode_color_arg_raw(u8 arg, const stage_ctx_t* ctx) {
         case GX_CC_A2:    return val_reg(GX_TEVREG2, CH_ALPHA, GPU_TEVOP_RGB_SRC_ALPHA);
         case GX_CC_TEXC:  return ctx->tex ? val_src(V_TEX, ctx->tex, GPU_TEVOP_RGB_SRC_COLOR) : val_kind(V_ONE);
         case GX_CC_TEXA:  return ctx->tex ? val_src(V_TEX, ctx->tex, GPU_TEVOP_RGB_SRC_ALPHA) : val_kind(V_ONE);
-        case GX_CC_RASC:  return ctx->ras_sec ? val_src(V_RAS, GPU_FRAGMENT_SECONDARY_COLOR, GPU_TEVOP_RGB_SRC_COLOR)
+        case GX_CC_RASC:  return ctx->ras_pri ? val_src(V_RAS, GPU_FRAGMENT_PRIMARY_COLOR, GPU_TEVOP_RGB_SRC_COLOR)
+                               : ctx->ras_sec ? val_src(V_RAS, GPU_FRAGMENT_SECONDARY_COLOR, GPU_TEVOP_RGB_SRC_COLOR)
                                : ctx->ras_zero ? val_kind(V_ZERO) : val_src(V_RAS, 0, GPU_TEVOP_RGB_SRC_COLOR);
         case GX_CC_RASA:
             if (ctx->bump) return val_src(V_TEX, ctx->bump, ctx->bump_cop);
@@ -1453,6 +1466,7 @@ static void compile(Compiler* c, const GxUnitMap* map, bool allow_two) {
         bool on1 = st->channel == GX_COLOR1 || st->channel == GX_ALPHA1 || st->channel == GX_COLOR1A1;
         ctx.ras_zero = st->channel == GX_COLOR_ZERO || st->channel == GX_COLOR_NULL || on1 != ch1;
         ctx.ras_sec = s_frag_sec && on1 && !ch1;
+        ctx.ras_pri = s_frag_pri && !on1 && !ch1 && !ctx.ras_zero;
         Val cin[4], ain[4];
         for (int i = 0; i < 4; i++) {
             cin[i] = decode_color_arg(st->color_in[i], &ctx);
@@ -1786,7 +1800,7 @@ static size_t s_key_len;
 
 static u32 build_key(const GxUnitMap* map) {
     s_key.n = s_cur_n;
-    s_key.pad = s_frag_sec;
+    s_key.pad = frag_bits();
     memcpy(s_key.stage_unit, map->stage_unit, sizeof(s_key.stage_unit));
     memcpy(s_key.stage_bump, map->stage_bump, sizeof(s_key.stage_bump));
     for (int u = 0; u < GX_PICA_TEX_UNITS; u++) s_key.unit_swizzle[u] = u < map->unit_count ? map->unit_swizzle[u] : 0;
@@ -2037,7 +2051,7 @@ u8 gx_tev_apply(const GxUnitMap* map) {
     s_was_tint = tint;
     // Texture-only changes keep the stages and constants: the program is the
     // one applied last unless the unit map or secondary color changed
-    if (!tint && s_applied_valid && s_applied.pad == s_frag_sec &&
+    if (!tint && s_applied_valid && s_applied.pad == frag_bits() &&
         memcmp(s_applied.stage_unit, map->stage_unit, sizeof(s_applied.stage_unit)) == 0 &&
         memcmp(s_applied.stage_bump, map->stage_bump, sizeof(s_applied.stage_bump)) == 0) {
         bool same = true;
@@ -2059,7 +2073,7 @@ u8 gx_tev_apply(const GxUnitMap* map) {
         memcpy(s_tint_env, env, sizeof(s_tint_env));
         if (tint_fallback(s_tint_env, fallback, map)) env = s_tint_env;
     }
-    s_applied.pad = s_frag_sec;
+    s_applied.pad = frag_bits();
     memcpy(s_applied.stage_unit, map->stage_unit, sizeof(s_applied.stage_unit));
     memcpy(s_applied.stage_bump, map->stage_bump, sizeof(s_applied.stage_bump));
     for (int u = 0; u < GX_PICA_TEX_UNITS; u++) s_applied.unit_swizzle[u] = u < map->unit_count ? map->unit_swizzle[u] : 0;

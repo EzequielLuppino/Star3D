@@ -574,6 +574,7 @@ void gx_tev_dump_program(const GxUnitMap* map);
 // GX lighting channel the vertex color carries (0 or 1)
 int gx_tev_ras_channel(void);
 void gx_tev_set_frag_secondary(bool on);
+void gx_tev_set_frag_primary(bool on);  // Channel 0 color from fragment lighting (S3D_FRAG_CH0)
 bool gx_tev_reads_ch1_color(void);
 
 // gx_tex.c

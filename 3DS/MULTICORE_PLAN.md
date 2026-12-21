@@ -4884,7 +4884,8 @@ sampler: GPU wait (previous frame) 4.3, gx.draw 3.1, c3d.uniforms 3.0,
 dl.segment 2.9, GXCopyTex 2.7, gather16 2.05, state delta 1.8, lookup 1.8.
 
 - **Copy queue budget 24 -> 64 (gx_copy.c QUEUE_BUDGET), correctness.** At
-  the 3D hub the 640x480 reflection copy was skipped every frame
+  the 3D hub the 640x480 depth copy (fmt 0x11; first written "reflection",
+  corrected by the copy list below) was skipped every frame
   (gx.copytex_over_budget 1/frame, "kept stale"): the 24 dates from
   citro3d's 32-entry queue; gx_c3d_queue.c has 256. Costs the copy it now
   makes: 3D 39.16 -> 40.48 ms, 2D unchanged (build DC923E59).
@@ -4897,3 +4898,87 @@ dl.segment 2.9, GXCopyTex 2.7, gather16 2.05, state delta 1.8, lookup 1.8.
   attributes.** Disabled attributes are never decoded, so states differing
   only there now share one entry. Two runs, both orders: 2D 33.33/33.41 ->
   31.66/32.09 ms; 3D unchanged (40.81/41.20 vs 41.22/41.25). Build 71A210D0.
+
+### Round 6 re-priced: not now (2026-12-20, builds 8FF51189 / C2A2CF44)
+
+- Per-eye render-thread time in draw_eyes (temporary counters, frozen 3D
+  hub, 463 draws): eye 0 4.73 ms/frame (includes citro3d's flush of each
+  draw's state), eye 1 2.31 ms. The thin emitter (S3D_C3D_FAST) already
+  sends a template draw packet, so per-list prebuilt command buffers would
+  save little on top; replaying eye 0's commands for eye 1 at most ~2 ms.
+- gx.wait_gpu_prev 4.6-4.9 ms/frame inside frame.touchui (gx_ui_begin
+  waits for the previous frame because citro2d rewrites its vertex buffer
+  each frame). Skipping it (S3D_DBG_UI_NOWAIT, unsafe, removed again):
+  3D 40.36/40.47, 2D 33.36/33.36 ms: no gain, the wait is slack.
+- So in 3D the GPU is the wall again, counted whole: p3d 33.9 + ppf
+  (display transfers, copies) 3.06 + psc 0.65 = ~37.6 of the 40.3 ms frame;
+  the render thread's own work is ~32 ms. In 2D the CPU is the wall (GPU
+  ~25 of 32.8 ms). Round 6 (render thread) can only help 2D, which is
+  already at 30.5 fps; 3D needs GPU levers.
+
+### Screen copies priced (2026-12-20, build 72566A45) — small
+
+New pricing aids (live): S3D_DBG_COPY_LIST=1 (logs one frame's copies in
+300), S3D_DBG_COPY_SKIP=k (skips the k-th copy, texture kept stale),
+S3D_COPY_RIGHT=0 (no right-eye copies; the right eye samples the left's).
+3D hub, 7 copies a frame: #1-#5 32x32 RGBA8 (offscreen targets, 3 queue
+entries each), #6 640x480 fmt 0x4 (11 entries: copy, edges, mips, right
+eye), #7 640x480 depth fmt 0x11. Frozen, 3 rounds:
+
+| test | frame ms | GPU ms | ppf ms |
+|---|---|---|---|
+| all copies | 40.77 | 34.35 | 3.08 |
+| skip #6 | 40.20 | 34.50 | 2.09 |
+| skip #7 | 41.10 | 34.24 | 2.71 |
+| skip #1 | 41.56 | 34.20 | 3.06 |
+| S3D_COPY_RIGHT 1 / 0 | 40.76 / 40.50 | 34.35 / 34.38 | 3.13 / 2.37 |
+
+Transfers partly overlap the 3D work: even the biggest copy is worth only
+~0.6 ms of frame, the right-eye copies ~0.26 ms (with a parallax risk). Not
+a lever. 3D stays bound by vertex work (p3d ~34 ms).
+
+### Round 1 revisited: the pixel side of per-pixel lighting (build E041A871) — worth building
+
+`S3D_DBG_NOLIGHT=3` (testing, live): as 2 (lit draws send the normal for
+fragment lighting, no vertex lighting), plus channel 0's lights set up in the
+fragment lighting environment (setup_spec_lights_ch(0), the specular path's
+LUT mapping); the result is not used by the combiners, so this prices the
+per-pixel work only. Frozen 3D hub, 4 rounds:
+
+| S3D_DBG_NOLIGHT | frame ms | GPU ms |
+|---|---|---|
+| 0 | 40.63 | 34.19 |
+| 2 | 37.87 | 31.30 |
+| 3 | 38.22 | 31.40 |
+| 1 | 35.94 | 29.31 |
+
+The fragment lighting unit costs ~0.1 ms of GPU (+0.35 frame) here, so
+channel 0 per pixel would net about -2.4 ms of frame in 3D. To build: the
+combiners take channel 0 from the fragment primary colour, times the vertex
+or register material colour (GX: mat * clamp(amb + sum lights)); ambient
+from register or vertex colour; the alpha channel's lighting; the fog light
+and channel 1 specular share the one environment (7 light slots).
+
+### Per-pixel channel 0, v1 (S3D_FRAG_CH0, default 1 after the user's check, build EEF053CF)
+
+gx_render.c frag_ch0_ok / setup_diffuse_lights, gx_tev.c ras_pri: channel 0
+with a register material and ambient, clamped diffuse, no specular
+attenuation, unlit alpha, <= 7 lights, no channel 1 specular and no fog
+light goes through fragment lighting: PICA material diffuse = mat,
+emission = mat * amb, each light diffuse = its colour (spotlight / distance
+LUTs from the specular path); stages on COLOR0 read
+GPU_FRAGMENT_PRIMARY_COLOR, the alpha stays the vertex shader's (lighting
+kept on with no colour lights). Fallback reasons are counted
+(gx.fragch0_no_*).
+
+3D hub: lit indices x lights 55164 -> 36708 a frame (-33%; the rest is
+mostly gx.fragch0_no_matvtx: material from the vertex colour). Bench, 4
+rounds: S3D_FRAG_CH0 0 / 1 = frame 40.49 / 40.19 ms, GPU 34.10 / 33.68.
+Known difference: GX clamps (amb + sum) before the material, the PICA after,
+so over-bright sums come out brighter. User check (live hub, off / on): no
+visible change, so the default is now S3D_FRAG_CH0=1.
+
+Covering vertex-colour materials needs the combiners to multiply the
+fragment primary by the vertex colour (an extra stage, carried through the
+translator's buffer logic as a held register); with the PICA material white
+that also makes the clamp exact (primary = clamp(amb + sum), times mat).
