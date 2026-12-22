@@ -720,13 +720,13 @@ static bool far_capture_quiet(void) {
 // S3D_FAR_SPLIT (live): 1 on, 0 off, 2 (testing) only the layer's part clipped,
 // 3 (testing) only the eyes' part clipped; S3D_FAR_CLIP_SIGN / _REV (testing, live):
 // flip the plane, reverse the coefficient order. S3D_FAR_CLIP_OVERLAP (live,
-// percent of the distance, default 10): the layer's part starts that much
+// percent of the distance, default 30; 10 left right-eye gaps, 60 was no better): the layer's part starts that much
 // nearer, so the two parts overlap instead of leaving a seam (white lines
 // along the cut, the right eye's layer shift being for twice the distance).
 // The overlap goes on the layer's side because the layer only fills pixels
 // the eyes left empty; on the eyes' side its depth hid layer draws in front
 // of it (missing polygons in both eyes, user 2026-12-22)
-static int s_far_split = 1, s_far_clip_sign = -1, s_far_clip_rev, s_far_clip_overlap = 10;
+static int s_far_split = 1, s_far_clip_sign = -1, s_far_clip_rev, s_far_clip_overlap = 30;
 static bool s_far_clip_on;
 
 // mode 0 off, 1 keep nearer than the layer distance, 2 keep beyond it
@@ -760,6 +760,20 @@ static void far_clip(int mode) {
 // rescaled so it writes the same depth as the uncut projection (z / w of the
 // two projections are affine in 1 / w, so this is exact)
 static int s_far_cut_mode = 1;
+// S3D_FAR_DBG (testing, live, bits): 1 skip the composite draws, 2 skip the
+// eye 0 copy into the layer, 4 draw nothing into the layer
+static int s_far_dbg;
+// The depth mapping of the frame's far layer draws (z / w = a + b / w, depth =
+// scale * z / w + offset), for the composite's depth bands; valid per frame
+static float s_far_band_map[4];
+// S3D_FAR_MARGIN (live, rows, default 56, 0..56, full resolution only): the
+// layer is drawn that much wider on both sides along the screen's horizontal
+// (into the texture's spare rows, 400 of 512 used), so the right eye's shifted
+// layer still has the left eye's view beside its frame. Without it the right
+// eye's screen edge showed the layer's border pixels repeated (orange patches,
+// user 2026-12-22). s_far_margin_used: this frame's (set at the first bind)
+static int s_far_margin = 56, s_far_margin_used;
+static u32 s_far_band_frame = ~0u;
 static bool s_far_cut_on;
 static C3D_Mtx s_far_cut_proj[2];
 static float s_far_cut_dm[2], s_far_cut_saved[2];
@@ -818,8 +832,9 @@ static bool far_layer_draw(u32 count, const void* indices) {
     CFG_LIVE(s_far_split, cfg_int("S3D_FAR_SPLIT", 1));
     CFG_LIVE(s_far_clip_sign, cfg_int("S3D_FAR_CLIP_SIGN", -1));
     CFG_LIVE(s_far_clip_rev, cfg_int("S3D_FAR_CLIP_REV", 0));
-    CFG_LIVE(s_far_clip_overlap, cfg_int("S3D_FAR_CLIP_OVERLAP", 10));
+    CFG_LIVE(s_far_clip_overlap, cfg_int("S3D_FAR_CLIP_OVERLAP", 30));
     CFG_LIVE(s_far_cut_mode, cfg_int("S3D_FAR_CUT", 1));
+    CFG_LIVE(s_far_dbg, cfg_int("S3D_FAR_DBG", 0));
     // S3D_FAR_SPLIT_INSIDE (testing, live): 1 (default) also splits draws whose
     // sphere contains the camera (nearest distance <= 0). With the user clip
     // plane they broke (missing polygons, one freeze; 2026-12-22); the frustum
@@ -830,6 +845,7 @@ static bool far_layer_draw(u32 count, const void* indices) {
                     g_gx_draw_w <= (float)s_far_dist && g_gx_draw_wfar > (float)s_far_dist &&
                     opaque && g_gx.pixel.color_update && !s_far_done && !s_eye_rebind && !far_capture_quiet() &&
                     s_eye_proj[0].r[3].z != 0.0f;
+    if (s_far_dbg & 4) far = straddle = false;
     C3D_Mtx layer_proj;
     float layer_dm[2];
     bool cut = straddle && s_far_cut_mode == 1;
@@ -852,21 +868,44 @@ static bool far_layer_draw(u32 count, const void* indices) {
         if (!s_far_used) {
             far_clear();
             s_far_used = true;
+            CFG_LIVE(s_far_margin, cfg_int("S3D_FAR_MARGIN", 56));
+            int m = gx_far_layer_scale() == 1 ? s_far_margin : 0;
+            s_far_margin_used = m < 0 ? 0 : m > 56 ? 56 : m & ~7;
         }
         PROF_COUNT("gx.far_layer_binds", 1);
     }
     int sc = gx_far_layer_scale();
-    C3D_SetViewport(0, 0, 240 / sc, 400 / sc);
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0] / sc, s_scissor[1] / sc, (s_scissor[2] + sc - 1) / sc,
-                   (s_scissor[3] + sc - 1) / sc);
-    const C3D_Mtx* proj = cut && s_far_split != 3 ? &layer_proj : &s_eye_proj[0];
-    if (memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], proj->r, sizeof(C3D_Mtx)))
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, proj);
-    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[0][0], s_eye_stereo[0][1], s_eye_stereo[0][2],
+    int mg = s_far_margin_used, H = 400 + 2 * mg;
+    C3D_SetViewport(0, 0, 240 / sc, H / sc);
+    int sy0 = s_scissor[1] <= 0 ? 0 : s_scissor[1] + mg, sy1 = s_scissor[3] >= 400 ? H : s_scissor[3] + mg;
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0] / sc, sy0 / sc, (s_scissor[2] + sc - 1) / sc, (sy1 + sc - 1) / sc);
+    // The margin: clip x (the screen's horizontal, where the stereo offset
+    // goes too) scaled by 400 / H keeps the frame's content in the middle
+    C3D_Mtx proj = cut && s_far_split != 3 ? layer_proj : s_eye_proj[0];
+    float kx = 400.0f / (float)H;
+    if (mg) {
+        proj.r[0].x *= kx;
+        proj.r[0].y *= kx;
+        proj.r[0].z *= kx;
+        proj.r[0].w *= kx;
+    }
+    if (memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], proj.r, sizeof(C3D_Mtx)))
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &proj);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[0][0] * kx, s_eye_stereo[0][1], s_eye_stereo[0][2],
                   s_eye_stereo[0][3]);
     C3D_StencilTest(true, GPU_ALWAYS, phase2 ? 2 : 1, 0xFF, 0xFF);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
     float dm_scale = s_dm_scale, dm_offset = s_dm_offset;
+    if (!straddle && !phase2) {
+        const C3D_Mtx* m = &s_eye_proj[0];
+        if (m->r[3].x == 0.0f && m->r[3].y == 0.0f && m->r[3].z == -1.0f && m->r[3].w == 0.0f) {
+            s_far_band_map[0] = -m->r[2].z;
+            s_far_band_map[1] = m->r[2].w;
+            s_far_band_map[2] = s_dm_scale;
+            s_far_band_map[3] = s_dm_offset;
+            s_far_band_frame = s_frame_number;
+        }
+    }
     if (cut && s_far_split != 3) depth_map_set(layer_dm[0], layer_dm[1]);
     else if (straddle && s_far_split != 3) far_clip(2);
     prune_state();
@@ -5179,9 +5218,23 @@ static void far_composite_pass(int pass) {
     CFG_LIVE(axis, cfg_int("S3D_FAR_LAYER_AXIS", 0));
     CFG_LIVE(sign, cfg_int("S3D_FAR_LAYER_SIGN", 1));
 
+    // S3D_FAR_BANDS (live, 1..4, default 3): eye 1's layer goes in as depth
+    // bands, each with the parallax of its distances (one shift was right
+    // only far away: the layer's content just past the distance landed a few
+    // pixels off its frame in the right eye, e.g. a tunnel's dark inside
+    // beside its arch, user 2026-12-22). Bands are even in 1 / distance from
+    // infinity to the layer distance; band k > 0 keeps the layer pixels nearer
+    // than its far edge (alpha test on the depth's middle byte, where the
+    // far range lives: the top byte is 0 beyond ~640) and draws over the band
+    // before it. Pass 2 (translucent) keeps one shift
+    static int bands = 3;
+    CFG_LIVE(bands, cfg_int("S3D_FAR_BANDS", 3));
+    int nb = pass == 1 && s_far_band_frame == s_frame_number ? bands : 1;
+    if (nb < 1) nb = 1;
+    if (nb > 4) nb = 4;
     u16* idx;
     u16 base;
-    GxOutVertex* v = gx_render_alloc_vertices(8, 12, &idx, &base);
+    GxOutVertex* v = gx_render_alloc_vertices(4 * (1 + nb), 6 * (1 + nb), &idx, &base);
     if (!v) return;
     // Just in front of the cleared depth (PICA depth = -z): only pixels
     // nothing was drawn on pass the GEQUAL test
@@ -5190,13 +5243,29 @@ static void far_composite_pass(int pass) {
     z -= 1.0f / 65536.0f;
     int sc = gx_far_layer_scale();
     float u1 = 240.0f / 256.0f, v1 = 400.0f / 512.0f;  // The same fractions at half resolution (120/128, 200/256)
-    float va = flipv ? 1.0f : 0.0f, vb = flipv ? 1.0f - v1 : v1;
+    float v0 = (float)s_far_margin_used / 512.0f;     // The frame sits past the margin (S3D_FAR_MARGIN)
+    float va = flipv ? 1.0f - v0 : v0, vb = flipv ? 1.0f - v0 - v1 : v0 + v1;
     // Eye 1: the far parallax (beyond twice the layer distance) between the eyes
-    float w = 2.0f * (float)s_far_dist;
-    float shift = (s_eye_stereo[1][0] - s_eye_stereo[0][0]) * (1.0f - s_eye_conv / w) * 0.5f * (float)sign;
-    float du = axis ? shift * u1 : 0.0f, dv = axis ? 0.0f : shift * (vb - va);
+    // (one band: the far parallax, beyond twice the layer distance)
+    float D = (float)s_far_dist;
+    u8 band_ref[4] = { 0, 0, 0, 0 };
     far_quad(v, idx, base, z, 0, va, u1, vb);
-    far_quad(v + 4, idx + 6, base + 4, z, du, va + dv, u1 + du, vb + dv);
+    for (int k = 0; k < nb; k++) {
+        // Band k spans 1 / w from k / (nb D) to (k + 1) / (nb D): band 0 is
+        // the farthest (all layer pixels), each next one nearer
+        float inv_c = nb == 1 ? 0.5f / D : ((float)k + 0.5f) / ((float)nb * D);
+        float shift = (s_eye_stereo[1][0] - s_eye_stereo[0][0]) * (1.0f - s_eye_conv * inv_c) * 0.5f * (float)sign;
+        float du = axis ? shift * u1 : 0.0f, dv = axis ? 0.0f : shift * (vb - va);
+        far_quad(v + 4 * (1 + k), idx + 6 * (1 + k), base + 4 * (1 + k), z, du, va + dv, u1 + du, vb + dv);
+        if (k > 0) {
+            // Nearer than the band's far edge w_e: depth above depth(w_e)
+            float inv_e = (float)k / ((float)nb * D);
+            const float* m = s_far_band_map;
+            float d = m[2] * (m[0] + m[1] * inv_e) + m[3];
+            float t = d * 16777215.0f / 256.0f;
+            band_ref[k] = t <= 0.0f ? 0 : t >= 255.0f ? 255 : (u8)t;
+        }
+    }
 
     far_quad_shader();
     C3D_Tex dtex = *tex;
@@ -5223,8 +5292,19 @@ static void far_composite_pass(int pass) {
     C3D_AlphaTest(true, GPU_GREATER, pass == 2 ? 1 : 0);
     C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
     const GxOutVertex* batch = &s_vbuf[s_batch_vstart];
-    far_draw_quad(batch, idx, s_eye_y[0], 1);
-    far_draw_quad(batch, idx + 6, s_eye_y[1], 1);
+    if (!(s_far_dbg & 1)) {
+        far_draw_quad(batch, idx, s_eye_y[0], 1);
+        for (int k = 0; k < nb; k++) {
+            if (k == 1) {
+                C3D_TexEnv* e = C3D_GetTexEnv(0);
+                C3D_TexEnvOpAlpha(e, GPU_TEVOP_A_SRC_B, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA);
+                gx_tev_hw_invalidate();
+            }
+            if (k > 0) C3D_AlphaTest(true, GPU_GREATER, band_ref[k]);
+            far_draw_quad(batch, idx + 6 * (1 + k), s_eye_y[1], 1);
+        }
+        if (nb > 1) PROF_COUNT("gx.far_layer_bands", nb);
+    }
     far_restore();
     if (pass == 1) {
         // Eye 0's finished image (near and far) into the layer's colour, so
@@ -5233,14 +5313,16 @@ static void far_composite_pass(int pass) {
         // composite draws, before the next ones; 240-wide eye rows into the
         // 256-wide layer: 30 tiles per row in, 32 out
         u8* src = gx_eye_color_buf(s_eye_y[0]);
-        if (src && gx_far_layer_scale() == 1 && tex->fmt == GPU_RGBA8) {
+        if (src && gx_far_layer_scale() == 1 && tex->fmt == GPU_RGBA8 && !(s_far_dbg & 2)) {
             if (gx_render_has_drawn()) {
                 C3D_FrameSplit(0);
                 gx_render_clear_drawn();
             }
             u32 line = 240 * 32, out_gap = (256 - 240) * 32;
             gx_c3d_tex_invalidate();
-            GX_TextureCopy((u32*)src, GX_BUFFER_DIM(line >> 4, 0), (u32*)tex->data, GX_BUFFER_DIM(line >> 4, out_gap >> 4),
+            // (past the margin: 8 rows per tile row of 256 * 8 * 4 bytes)
+            u8* dst = (u8*)tex->data + (s_far_margin_used / 8) * (256 * 8 * 4);
+            GX_TextureCopy((u32*)src, GX_BUFFER_DIM(line >> 4, 0), (u32*)dst, GX_BUFFER_DIM(line >> 4, out_gap >> 4),
                            line * (400 / 8), GX_TRANSFER_RAW_COPY(1));
             PROF_COUNT("gx.far_layer_eye0_copies", 1);
         }

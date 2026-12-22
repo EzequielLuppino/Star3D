@@ -260,6 +260,42 @@ static void serve_listing(int fd, const char* dir) {
     send_str(fd, out);
 }
 
+// The newest screenshots (Luma's Rosalina menu saves them as
+// YYYY-MM-DD_HH-MM-SS.mmm_top / _top_right / _bot .bmp): names sort by time,
+// the last 12 are listed, oldest first
+#define SHOT_DIR "sdmc:/luma/screenshots"
+static int shot_cmp(const void* a, const void* b) { return strcmp((const char*)a, (const char*)b); }
+static void serve_shot_listing(int fd) {
+    DIR* d = opendir(SHOT_DIR);
+    if (!d) {
+        respond(fd, "404 Not Found", "no screenshots folder\n");
+        return;
+    }
+    enum { MAX_SHOTS = 1024, NAME = 48 };
+    static char names[MAX_SHOTS][NAME];
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL && n < MAX_SHOTS) {
+        size_t l = strlen(e->d_name);
+        if (l < 5 || l >= NAME || strcmp(e->d_name + l - 4, ".bmp")) continue;
+        memcpy(names[n++], e->d_name, l + 1);
+    }
+    closedir(d);
+    qsort(names, (size_t)n, NAME, shot_cmp);
+    static char out[1024];
+    size_t at = 0;
+    for (int i = n > 12 ? n - 12 : 0; i < n; i++) {
+        size_t l = strlen(names[i]);
+        if (at + l + 2 >= sizeof(out)) break;
+        memcpy(out + at, names[i], l);
+        at += l;
+        out[at++] = '\n';
+    }
+    out[at] = 0;
+    header(fd, "200 OK", "text/plain", (u32)at);
+    send_str(fd, out);
+}
+
 // PUT: write the request body to "path" via a temp file + rename
 static bool save_body(int fd, const char* path, u32 len, bool first_chunk_pending, const char* pending,
                       u32 pending_len) {
@@ -347,7 +383,7 @@ static void handle(int c) {
 
     if (!strcmp(path, "/")) {
         char st[256];
-        snprintf(st, sizeof(st), "Star 3D net server: GET /log /env.txt /settings.txt /cmd.txt /captures[/dir[/file]], "
+        snprintf(st, sizeof(st), "Star 3D net server: GET /log /env.txt /settings.txt /cmd.txt /captures[/dir[/file]] /screenshots[/file], "
                                  "PUT /cmd.txt /env.txt /settings.txt /app.3dsx /romfs.bin, GET /restart\n");
         respond(c, "200 OK", st);
         return;
@@ -374,6 +410,20 @@ static void handle(int c) {
         return;
     }
 
+    // /screenshots[/file]: the newest Home-menu screenshots (GET only)
+    if (get && !strncmp(path, "/screenshots", 12) && (path[12] == 0 || path[12] == '/')) {
+        const char* f = path[12] == '/' ? path + 13 : "";
+        if (!f[0]) {
+            serve_shot_listing(c);
+        } else if (!name_ok(f)) {
+            respond(c, "403 Forbidden", "bad path\n");
+        } else {
+            char full[256];
+            snprintf(full, sizeof(full), SHOT_DIR "/%s", f);
+            serve_file(c, full);
+        }
+        return;
+    }
     // /captures[/dir[/file]]
     if (!strncmp(path, "/captures", 9) && (path[9] == 0 || path[9] == '/')) {
         if (!get) {

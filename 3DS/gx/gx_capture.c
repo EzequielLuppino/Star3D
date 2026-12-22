@@ -542,7 +542,7 @@ static void write_info(const C3D_FrameBuf* fb, int top_mode, bool lowres, u32 dm
     fprintf(f, "depth range drawn %lu..%lu (0 = cleared = far, larger = nearer)\n", (unsigned long)dmin,
             (unsigned long)dmax);
     fputs("\nfiles (frame N = the marked frame; each pass is one later frame):\n"
-          "color.bmp     frame N as drawn\n"
+          "color.bmp     frame N as drawn (color_right.bmp: the right eye, stereo)\n"
           "alpha.bmp     its alpha channel\n"
           "depth.bmp     its depth: white nearest, dark gray farthest drawn, black never drawn\n"
           "depth.bin     raw depth, u32 per pixel, landscape rows top to bottom\n"
@@ -586,6 +586,18 @@ void gx_capture_frame(const C3D_FrameBuf* fb, int top_mode, bool lowres) {
         cap_writer_start();
         make_dir();
         write_color("color.bmp", fb, fb->colorFmt != GPU_RB_RGB8 && fb->colorFmt != GPU_RB_RGB565);
+        // Stereo: the right eye's colour too (color_right.bmp), from the
+        // stereo target's second eye (240x400 RGBA8, gx_eye_color_buf)
+        void* right = top_mode == 1 ? gx_eye_color_buf(1) : NULL;
+        if (right) {
+            C3D_FrameBuf r = *fb;
+            r.colorBuf = right;
+            r.width = 240;
+            r.height = 400;
+            r.colorFmt = GPU_RB_RGBA8;
+            invalidate(r.colorBuf, 240 * 400 * 4);
+            write_color("color_right.bmp", &r, false);
+        }
         u32 dmin = 0, dmax = 0;
         if (fb->depthBuf) write_depth(fb, &dmin, &dmax);
         // The EFB copy PPMs (~2 MB in ~15 files on a slow SD) are opt-in now:
@@ -595,6 +607,16 @@ void gx_capture_frame(const C3D_FrameBuf* fb, int top_mode, bool lowres) {
         // a single BMP (reflect_copy.bmp), to compare its orientation to the screen
         if (cfg_bool("S3D_DBG_WATER_MTX", false)) gx_copy_dump_screen();
         write_info(fb, top_mode, lowres, dmin, dmax);
+        // S3D_CAP_LITE: 1 the marked frame only (colour, both eyes, depth; no
+        // pass frames), 0 all passes, -1 (default) lite while the far layer
+        // exists: captures with it froze the console (user 2026-12-22)
+        int lite = cfg_int("S3D_CAP_LITE", -1);
+        if (lite < 0) lite = gx_far_layer_tex() != NULL;
+        if (lite) {
+            g_gx_cap_mode = GX_CAP_NONE;
+            LOG_WARN("capture", "lite capture (marked frame only), files land in %s (background)", s_dir);
+            return;
+        }
         s_states = fopen("capmem:/states.txt", "w");
         if (s_states) log_set_tee(s_states);
     } else {

@@ -5181,3 +5181,34 @@ Also seen on the way, both still open:
   fade band before their cut darken instead of fading (the user's palm tree).
 - With the far layer on and vertex lighting (S3D_FRAG_CH0=0), everything went
   dark; with the layer off it looked fine.
+
+### Far layer parked (2026-12-22, build B57F6F85)
+
+The far layer stays opt-in (S3D_FAR_LAYER=0 by default) and is parked: about
+-2.3 ms at the frozen 3D hub at 800 (nothing in 2D), while the user kept
+finding right-eye errors. Drawing the distance once from eye 0 and shifting it
+for eye 1 is an approximation that is never exact near the cutoff, and each
+check needs the user's eyes on the 3D screen.
+
+Done on the way (all live switches):
+- S3D_FAR_CLIP_OVERLAP default 30: 10 left right-eye gaps at the seam, 60 was
+  no better than 30.
+- S3D_FAR_BANDS (default 3): eye 1's layer in depth bands, each with the
+  parallax of its distances (alpha test on the layer depth's middle byte).
+  Little visible difference at the spots checked (26 pixels at the arch).
+- S3D_FAR_MARGIN (default 56): the layer is drawn 56 rows wider on both sides
+  of the screen's horizontal (the texture's spare rows), so eye 1's shifted
+  layer has content beside the frame. Fixed the orange patches at the right
+  eye's left edge: 213 -> 30 differing pixels against the layer off. Costs
+  ~28% more layer pixels (not measured).
+- S3D_FAR_DBG (bits 1/2/4) to switch parts off.
+- The "far layer + vertex lighting = everything dark" report did not
+  reproduce from boot (layer on, S3D_FRAG_CH0=0 since boot): it came from
+  switching S3D_FRAG_CH0 live.
+
+Still open with the layer: the user saw a right-eye error at another spot with
+build B57F6F85 (not looked at).
+
+Tools added for this work: the net server's /screenshots route (the newest
+Home-menu screenshots), color_right.bmp in captures, lite captures while the
+layer exists (S3D_CAP_LITE), spot `arch` saved on the SD.

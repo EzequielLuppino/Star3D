@@ -54,7 +54,8 @@
 ## Render capture (bugs 7, 8)
 
 Each mark (L+R+SELECT, Settings > "Log snapshot (mark)", remote `mark`) writes `sdmc:/3ds/star3d/captures/YYYYMMDD_HHMMSS_f<frame>/` over 5 frames. `info.txt` explains each file:
-- color/alpha/depth.bmp, plus depth.bin (raw u32), for the marked frame.
+- color/alpha/depth.bmp, plus depth.bin (raw u32), for the marked frame; in 3D also color_right.bmp (the right eye).
+- While the far layer exists (S3D_FAR_LAYER at boot) the capture is lite: the marked frame only, no pass frames (full captures froze the console with the layer). S3D_CAP_LITE=1 / 0 forces lite / full.
 - copyN.ppm: EFB copies.
 - id.bmp + states.txt: state index per pixel, plus the TEV/texture/light dump of each state. Decode a pixel as R/17 + 16*G/17 + 256*B/85, then look for `state #N` in states.txt. The colour holds only 10 bits: with more than 1024 states the index wraps (N, N + 1024 look the same). Krazoa in the rain has ~1475 states, and its last full-screen filter (#1355 -> colour 331) covers the whole ID image (bug 33).
 - tint.bmp: TEV fallbacks.

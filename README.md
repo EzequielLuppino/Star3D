@@ -282,7 +282,9 @@ default 8080) starts a tiny server on core 3 (port/netsrv_3ds.c):
 
 - `GET /log` — the log (flushed first), `/log.1` (the rotated earlier part),
   `/log.prev` (the previous boot's log), `/env.txt`, `/settings.txt`,
-  `/cmd.txt`, `/captures`, `/captures/<dir>`, `/captures/<dir>/<file>`
+  `/cmd.txt`, `/captures`, `/captures/<dir>`, `/captures/<dir>/<file>`,
+  `/screenshots` (the 12 newest Home-menu screenshots in `sdmc:/luma/screenshots`),
+  `/screenshots/<file>`
 - `PUT /cmd.txt`, `/env.txt`, `/settings.txt` — write a file (a cmd.txt PUT
   is picked up immediately)
 - `PUT /app.3dsx` — a new code image. It replaces
