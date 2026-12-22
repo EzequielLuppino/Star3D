@@ -581,6 +581,7 @@ bool gx_tev_frag_primary_ok(void);
 C3D_Tex* gx_far_layer_tex(void);
 void* gx_far_layer_depth(void);
 bool gx_far_layer_bound(void);
+void gx_far_layer_clear(void);
 bool gx_far_layer_bind(bool on);
 void gx_far_layer_create(void);
 int gx_far_layer_scale(void);  // 1 full, 2 half resolution

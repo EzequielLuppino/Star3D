@@ -1135,6 +1135,12 @@ void* gx_eye_color_buf(int vy) {
     return (u8*)big_target->frameBuf.colorBuf + (vy ? C3D_CalcColorBufSize(240, 400, GPU_RB_RGBA8) : 0);
 }
 
+// The layer's colour, depth and stencil to 0 with a memory fill (no draw
+// state touched, so it is safe in the middle of a draw)
+void gx_far_layer_clear(void) {
+    if (far_target) C3D_FrameBufClear(&far_target->frameBuf, C3D_CLEAR_ALL, 0, 0);
+}
+
 // Is the far layer the target being drawn on now?
 bool gx_far_layer_bound(void) {
     const C3D_FrameBuf* fb = C3D_GetFrameBuf();

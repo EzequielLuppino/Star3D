@@ -176,6 +176,14 @@ static float s_eye_focus = -1.0f;  // Latest camera-to-Fox distance (port_stereo
 static float s_eye_hud;            // S3D_STEREO_HUD_X1000: HUD parallax, fraction of s_eye_sep
 static int s_eye_y[2];             // Viewport y of each eye
 static C3D_Mtx s_eye_proj[2];
+// The depth map last set (PICA depth = scale * z / w + offset), so the far
+// layer's frustum cut can rescale it and put it back
+static float s_dm_scale = -1.0f, s_dm_offset = 0.0f;
+static void depth_map_set(float scale, float offset) {
+    s_dm_scale = scale;
+    s_dm_offset = offset;
+    C3D_DepthMap(true, scale, offset);
+}
 // Close-up clamp (STEREO_PLAN.md): the vertex shader applies the parallax
 // offset x += eye*sep*max(w - conv, -C*w) per vertex, so a pixel nearer than
 // conv/(1+C) keeps a parallax of at most C times the parallax at infinity
@@ -744,6 +752,47 @@ static void far_clip(int mode) {
     s_far_clip_on = true;
 }
 
+// S3D_FAR_CUT (live): 1 (default) cuts with the frustum instead of the user
+// clip plane, which broke on hardware for meshes reaching behind the camera
+// (a white wedge, missing polygons, one freeze; user 2026-12-22). The cut
+// draw gets a projection whose far plane (eyes) or near plane (layer) sits at
+// the layer distance, so the PICA's own z clipping cuts it, and a depth map
+// rescaled so it writes the same depth as the uncut projection (z / w of the
+// two projections are affine in 1 / w, so this is exact)
+static int s_far_cut_mode = 1;
+static bool s_far_cut_on;
+static C3D_Mtx s_far_cut_proj[2];
+static float s_far_cut_dm[2], s_far_cut_saved[2];
+
+// mode 1: keep nearer than the distance, 2: keep beyond it (less the overlap)
+static bool far_cut_proj(const C3D_Mtx* src, int mode, C3D_Mtx* out, float* scale, float* offset) {
+    const C3D_FVec* z = &src->r[2];
+    const C3D_FVec* w = &src->r[3];
+    if (w->x != 0.0f || w->y != 0.0f || w->z != -1.0f || w->w != 0.0f || z->x != 0.0f || z->y != 0.0f) return false;
+    // z / w = a + b / w (w = view distance), -1 at the near plane, 0 at the far
+    float a = -z->z, b = z->w;
+    if (b == 0.0f) return false;
+    float inv_n = (-1.0f - a) / b, inv_f = -a / b, D = (float)s_far_dist;
+    float a2, b2;
+    if (mode == 1) {
+        if (inv_n <= 1.0f / D) return false;
+        b2 = -1.0f / (inv_n - 1.0f / D);
+        a2 = -b2 / D;
+    } else {
+        D *= 1.0f - (float)s_far_clip_overlap * 0.01f;
+        if (inv_f >= 1.0f / D) return false;
+        b2 = -1.0f / (1.0f / D - inv_f);
+        a2 = -b2 * inv_f;
+    }
+    *out = *src;
+    out->r[2].z = -a2;
+    out->r[2].w = b2;
+    float alpha = b / b2, beta = a - alpha * a2;
+    *scale = s_dm_scale * alpha;
+    *offset = s_dm_scale * beta + s_dm_offset;
+    return true;
+}
+
 static bool far_layer_draw(u32 count, const void* indices) {
     if (s_far_frame != s_frame_number) {
         s_far_frame = s_frame_number;
@@ -770,10 +819,26 @@ static bool far_layer_draw(u32 count, const void* indices) {
     CFG_LIVE(s_far_clip_sign, cfg_int("S3D_FAR_CLIP_SIGN", -1));
     CFG_LIVE(s_far_clip_rev, cfg_int("S3D_FAR_CLIP_REV", 0));
     CFG_LIVE(s_far_clip_overlap, cfg_int("S3D_FAR_CLIP_OVERLAP", 10));
-    bool straddle = !far && s_far_split && s_far_dist > 0 && !s_raw_draw && s_eye_stereo[0][0] != 0.0f &&
+    CFG_LIVE(s_far_cut_mode, cfg_int("S3D_FAR_CUT", 1));
+    // S3D_FAR_SPLIT_INSIDE (testing, live): 1 (default) also splits draws whose
+    // sphere contains the camera (nearest distance <= 0). With the user clip
+    // plane they broke (missing polygons, one freeze; 2026-12-22); the frustum
+    // cut is the PICA's normal clipping, so they split with it only
+    static int split_inside = 1;
+    CFG_LIVE(split_inside, cfg_int("S3D_FAR_SPLIT_INSIDE", 1));
+    bool straddle = !far && s_far_split && ((split_inside && s_far_cut_mode == 1) || g_gx_draw_w > 0.0f) && s_far_dist > 0 && !s_raw_draw && s_eye_stereo[0][0] != 0.0f &&
                     g_gx_draw_w <= (float)s_far_dist && g_gx_draw_wfar > (float)s_far_dist &&
                     opaque && g_gx.pixel.color_update && !s_far_done && !s_eye_rebind && !far_capture_quiet() &&
                     s_eye_proj[0].r[3].z != 0.0f;
+    C3D_Mtx layer_proj;
+    float layer_dm[2];
+    bool cut = straddle && s_far_cut_mode == 1;
+    if (cut && !(far_cut_proj(&s_eye_proj[0], 2, &layer_proj, &layer_dm[0], &layer_dm[1]) &&
+                 far_cut_proj(&s_eye_proj[0], 1, &s_far_cut_proj[0], &s_far_cut_dm[0], &s_far_cut_dm[1]) &&
+                 far_cut_proj(&s_eye_proj[1], 1, &s_far_cut_proj[1], &s_far_cut_dm[0], &s_far_cut_dm[1]))) {
+        PROF_COUNT("gx.far_layer_cut_fails", 1);
+        straddle = cut = false;
+    }
     bool bound = gx_far_layer_bound();
     if (!far && !straddle) {
         if (bound) {
@@ -794,22 +859,37 @@ static bool far_layer_draw(u32 count, const void* indices) {
     C3D_SetViewport(0, 0, 240 / sc, 400 / sc);
     C3D_SetScissor(GPU_SCISSOR_NORMAL, s_scissor[0] / sc, s_scissor[1] / sc, (s_scissor[2] + sc - 1) / sc,
                    (s_scissor[3] + sc - 1) / sc);
-    if (memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], s_eye_proj[0].r, sizeof(C3D_Mtx)))
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[0]);
+    const C3D_Mtx* proj = cut && s_far_split != 3 ? &layer_proj : &s_eye_proj[0];
+    if (memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], proj->r, sizeof(C3D_Mtx)))
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, proj);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[0][0], s_eye_stereo[0][1], s_eye_stereo[0][2],
                   s_eye_stereo[0][3]);
     C3D_StencilTest(true, GPU_ALWAYS, phase2 ? 2 : 1, 0xFF, 0xFF);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
-    if (straddle && s_far_split != 3) far_clip(2);
+    float dm_scale = s_dm_scale, dm_offset = s_dm_offset;
+    if (cut && s_far_split != 3) depth_map_set(layer_dm[0], layer_dm[1]);
+    else if (straddle && s_far_split != 3) far_clip(2);
     prune_state();
     gx_gpu_sync_before_draw();
     C3D_DrawElementsFast(count, C3D_UNSIGNED_SHORT, indices);
     if (straddle) {
-        // The near part: the caller draws the eyes, then turns the plane off
+        // The near part: the caller draws the eyes, then puts the projection,
+        // depth map or plane back
         gx_far_layer_bind(false);
         C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
-        if (s_far_split != 2) far_clip(1);
-        else far_clip(0);
+        if (cut) {
+            depth_map_set(dm_scale, dm_offset);
+            if (s_far_split != 2) {
+                s_far_cut_saved[0] = dm_scale;
+                s_far_cut_saved[1] = dm_offset;
+                depth_map_set(s_far_cut_dm[0], s_far_cut_dm[1]);
+                s_far_cut_on = true;
+            }
+        } else if (s_far_split != 2) {
+            far_clip(1);
+        } else {
+            far_clip(0);
+        }
         PROF_COUNT("gx.far_layer_straddles", 1);
         return false;
     }
@@ -918,10 +998,11 @@ static void draw_eyes(u32 count, const void* indices) {
             // (S3D_EYE_PROJ_SKIP, live; perf loop round 6)
             static int proj_skip = 1;
             CFG_LIVE(proj_skip, cfg_int("S3D_EYE_PROJ_SKIP", 1));
-            if (proj_skip && !memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], s_eye_proj[e].r, sizeof(C3D_Mtx)))
+            const C3D_Mtx* proj = s_far_cut_on ? &s_far_cut_proj[e] : &s_eye_proj[e];
+            if (proj_skip && !memcmp(&C3D_FVUnif[GPU_VERTEX_SHADER][s_loc_projection], proj->r, sizeof(C3D_Mtx)))
                 PROF_COUNT("gx.eye_proj_skipped", 1);
             else
-                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[e]);
+                C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, proj);
             C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[e][0], s_eye_stereo[e][1],
                           s_eye_stereo[e][2], s_eye_stereo[e][3]);
         }
@@ -936,6 +1017,10 @@ static void draw_eyes(u32 count, const void* indices) {
         C3D_DrawElementsFast(count, C3D_UNSIGNED_SHORT, indices);  // Library path unless S3D_C3D_FAST has 1
     }
     if (s_far_clip_on) far_clip(0);
+    if (s_far_cut_on) {
+        depth_map_set(s_far_cut_saved[0], s_far_cut_saved[1]);
+        s_far_cut_on = false;
+    }
     if (s_eye_rebind) {
         for (int u = 0; u < GX_PICA_TEX_UNITS; u++) {
             if (s_unit_copy[0][u]) bind_unit(u, s_unit_copy[0][u], 0);
@@ -3247,12 +3332,12 @@ static void capture_override(void) {
 static void depth_map_apply(float extra) {
     float vn = g_gx.viewport[4], vf = g_gx.viewport[5];
     if (!s_depth_bias || vf <= vn) {
-        C3D_DepthMap(true, -1.0f, 0.0f);
+        depth_map_set(-1.0f, 0.0f);
         return;
     }
     // z_ndc -1 (near) .. 0 (far): GX depth = vf + (vf - vn) * z_ndc
     if (vn < 0.0f) PROF_COUNT("gx.depthmap_neg", 1);
-    C3D_DepthMap(true, -(vf - vn), 1.0f - vf + extra);
+    depth_map_set(-(vf - vn), 1.0f - vf + extra);
 }
 
 static void apply_depth_map(void) {
@@ -4977,7 +5062,7 @@ void gx_render_clear_efb_rect(u32 left, u32 top, u32 wd, u32 ht) {
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_CullFace(GPU_CULL_NONE);
-    C3D_DepthMap(true, -1.0f, 0.0f);
+    depth_map_set(-1.0f, 0.0f);
     C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
     C3D_LightEnvBind(NULL);
 
@@ -5037,7 +5122,7 @@ static void far_quad_shader(void) {
     use_layout(LAYOUT_STD, 1.0f, 1.0f);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_CullFace(GPU_CULL_NONE);
-    C3D_DepthMap(true, -1.0f, 0.0f);
+    depth_map_set(-1.0f, 0.0f);
     C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
     C3D_LightEnvBind(NULL);
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
@@ -5062,28 +5147,17 @@ static void far_restore(void) {
     g_gx.posmtx_rows |= 7;
 }
 
-// The layer (bound) to color 0, depth far, stencil 0
+// The layer to color 0, depth far, stencil 0. It runs inside the first
+// layer draw of the frame: the old clear quad set its own shader, matrices,
+// TEV and depth map and left the game's to the next draw, so that draw came
+// out white at the camera (the white wedge over the tunnel floor and Fox,
+// user 2026-12-22). A memory fill, after the draws so far, touches no state
 static void far_clear(void) {
-    gx_render_flush();
-    u16* idx;
-    u16 base;
-    GxOutVertex* v = gx_render_alloc_vertices(4, 6, &idx, &base);
-    if (!v) return;
-    far_quad(v, idx, base, -1.0f / 65536.0f, 0, 0, 0, 0);
-    far_quad_shader();
-    C3D_TexEnv* env = C3D_GetTexEnv(0);
-    C3D_TexEnvInit(env);
-    C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
-    for (int i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
-    C3D_TexEnvBufUpdate(C3D_Both, 0);
-    gx_tev_hw_invalidate();
-    C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
-    C3D_AlphaTest(false, GPU_ALWAYS, 0);
-    C3D_StencilTest(true, GPU_ALWAYS, 0, 0xFF, 0xFF);
-    C3D_StencilOp(GPU_STENCIL_REPLACE, GPU_STENCIL_REPLACE, GPU_STENCIL_REPLACE);
-    far_draw_quad(&s_vbuf[s_batch_vstart], idx, 0, gx_far_layer_scale());
-    far_restore();
+    if (gx_render_has_drawn()) {
+        C3D_FrameSplit(0);
+        gx_render_clear_drawn();
+    }
+    gx_far_layer_clear();
     PROF_COUNT("gx.far_layer_clears", 1);
 }
 

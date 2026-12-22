@@ -5136,3 +5136,32 @@ far draws per frame. S3D_FAR_SPLIT 0 / 1: 36.99 / 38.01 ms, so the split
 costs ~1 ms of the layer's gain. The layer is created at boot only: put
 env.txt back only after the log shows "far layer ready", or the boot runs
 without it (a live S3D_FAR_LAYER then fails with "no VRAM").
+
+### Far layer: frustum cut and the clear fix (2026-12-22, build 43FAEB84)
+
+**The clip plane is not the problem it looked like.** The white wedge (tunnel
+floor drawn white at the camera, cutting through Fox) showed up with both cut
+methods. A capture (depth.bin) showed the wedge had real near depth, so the
+floor was drawn with the wrong state, not left out. Cause: far_clear ran
+inside the first layer draw of each frame and drew its clear quad with its own
+shader, identity position matrix, TEV and depth map, leaving the game's state
+to the next draw. The draw that triggered it came out white at the camera.
+Meshes containing the camera (the tunnel floor) are often that first draw.
+Fix: the clear is a memory fill (gx_far_layer_clear, after a frame split).
+
+**Frustum cut (S3D_FAR_CUT=1, default; 0 = user clip plane).** The near half
+gets a projection whose far plane sits at the distance, the far half one whose
+near plane sits at the distance less the overlap. The depth map is rescaled so
+both write exactly the depth of the uncut projection (z / w is affine in
+1 / w). Draws whose sphere contains the camera are split too
+(S3D_FAR_SPLIT_INSIDE=1). The user saw no visual problems at the tunnel, store
+and waterfall with the layer at 1600 (verified on in the log).
+
+**Cost (frozen 3D hub, one boot, RGBA8 layer, S3D_COPY_RIGHT=0):** layer off /
+800 / 1600: 42.40 / 40.12 / 42.98 ms (GPU 35.95 / 33.00 / 35.80). At 1600 only
+~64 draws are far: no gain. 800 is the useful distance; its visuals with the
+fixed clear are still to be checked.
+
+**Captures:** the game's L+R+SELECT mark takes a render capture, which still
+froze the console with the layer on (frame begin waited 10.9 s on the fence).
+The capture guard does not prevent it.
