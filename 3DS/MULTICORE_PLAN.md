@@ -5097,3 +5097,42 @@ into the layer too and composite those pixels a second time (stencil 2).
 took 10.9 s, the game stopped ~0.5 s later). The layer now sits out from a
 capture request until its passes are over plus ten frames
 (gx_capture_busy, far_capture_quiet).
+
+### Far layer: the depth split (2026-12-21/22, build D2901592)
+
+**Phase 2:** far translucent draws (after the first composite) go into the
+layer too, which first receives eye 0's finished image (GX_TextureCopy),
+and those pixels (stencil 2) are composited a second time
+(gx_far_composite2, hooked after sceneDrawTransparentPolys).
+S3D_FAR_PHASE2=0 (live) turns it off. The store's black square stayed.
+
+**The black square was a straddler:** a draw whose bounding sphere starts
+before the layer distance and ends beyond it went whole into the eyes. Its far
+part wrote eye depth and hid the layer content that should be in front (the
+composite only fills pixels the eyes left empty). Evidence: with the layer at
+1600 the store was fine and a mountain behind it broke instead, in both eyes.
+
+**Fix:** straddlers draw into the layer clipped to beyond the distance and into
+the eyes clipped to nearer than it, with the PICA user clip plane (registers
+0x47-0x4B, coefficients as f24 in x, y, z, w order, derived from the
+projection's z and w rows). Draws whose sphere contains the camera
+(nearest distance <= 0) are straddlers too (the tunnel). Live switches:
+S3D_FAR_SPLIT (1 on, 0 off, 2 layer's cut only, 3 eyes' cut only),
+S3D_FAR_CLIP_SIGN, S3D_FAR_CLIP_REV, S3D_FAR_CLIP_OVERLAP.
+
+**Hardware findings, settled live by the user at a tunnel in 3D:**
+- The plane keeps the side where its dot product with the clip-space
+  position is <= 0 (S3D_FAR_CLIP_SIGN=-1). With the opposite sign, each half
+  kept the wrong side: a big white wedge over the near ground and Fox.
+- The x, y, z, w order is right (S3D_FAR_CLIP_REV=1 did not help).
+- The seam needs an overlap (white lines along the cut without one). It must
+  be on the layer's side (S3D_FAR_CLIP_OVERLAP=10: the layer's part starts
+  10% nearer). On the eyes' side, its depth hid layer draws in front of it
+  (missing polygons in both eyes).
+
+**Cost (frozen 3D hub, one boot, layer at 800, S3D_COPY_RIGHT=0, RGBA8):**
+layer off / on 40.84 / 38.32 ms (GPU 34.44 / 32.25), 60 straddlers and 193
+far draws per frame. S3D_FAR_SPLIT 0 / 1: 36.99 / 38.01 ms, so the split
+costs ~1 ms of the layer's gain. The layer is created at boot only: put
+env.txt back only after the log shows "far layer ready", or the boot runs
+without it (a live S3D_FAR_LAYER then fails with "no VRAM").

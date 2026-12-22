@@ -667,7 +667,7 @@ static void report_vertex_work(void) {
     memset(s_vidx_slot, 0, sizeof(s_vidx_slot));
 }
 
-float g_gx_draw_w;
+float g_gx_draw_w, g_gx_draw_wfar;
 
 // C3D_DrawElements once per eye
 // --- Far layer (S3D_FAR_LAYER prototype, perf loop 2026-12-20) ------------------
@@ -682,6 +682,14 @@ float g_gx_draw_w;
 static int s_far_dist;
 static u32 s_far_frame;
 static bool s_far_used, s_far_done;
+// Second phase, between the two composites: far translucent draws go into
+// the layer too (it then holds eye 0's whole image, copied at the first
+// composite), hidden by the far depth there as on the GameCube; they mark
+// stencil 2, which the second composite copies to the eyes. Without it a far
+// translucent draw lies over far opaque geometry that should hide it (the
+// eyes get the layer's colour but no far depth: a black square on the
+// store, the user's first look)
+static bool s_far_t_used, s_far_done2;
 static void far_clear(void);
 
 // Render captures and the layer froze the console twice (2026-12-20): the
@@ -693,16 +701,81 @@ static bool far_capture_quiet(void) {
     return (s32)(s_frame_number - until) < 0;
 }
 
+// Depth split for draws that straddle the layer distance (nearest point before
+// it, farthest beyond): drawn into the eyes whole, their far part would hide
+// layer draws in front of it (the composite only fills pixels the eyes left
+// empty), the "missing polygon" of the user's looks (2026-12-21). They draw
+// into the layer clipped to beyond the distance and into the eyes clipped to
+// before it, with the PICA's user clip plane (registers 0x47-0x4B, kept where
+// the plane's dot product with the clip-space position is <= 0 on hardware:
+// S3D_FAR_CLIP_SIGN defaults to -1, user 2026-12-22).
+// S3D_FAR_SPLIT (live): 1 on, 0 off, 2 (testing) only the layer's part clipped,
+// 3 (testing) only the eyes' part clipped; S3D_FAR_CLIP_SIGN / _REV (testing, live):
+// flip the plane, reverse the coefficient order. S3D_FAR_CLIP_OVERLAP (live,
+// percent of the distance, default 10): the layer's part starts that much
+// nearer, so the two parts overlap instead of leaving a seam (white lines
+// along the cut, the right eye's layer shift being for twice the distance).
+// The overlap goes on the layer's side because the layer only fills pixels
+// the eyes left empty; on the eyes' side its depth hid layer draws in front
+// of it (missing polygons in both eyes, user 2026-12-22)
+static int s_far_split = 1, s_far_clip_sign = -1, s_far_clip_rev, s_far_clip_overlap = 10;
+static bool s_far_clip_on;
+
+// mode 0 off, 1 keep nearer than the layer distance, 2 keep beyond it
+static void far_clip(int mode) {
+    if (!mode) {
+        if (s_far_clip_on) GPUCMD_AddWrite(GPUREG_FRAGOP_CLIP, 0);
+        s_far_clip_on = false;
+        return;
+    }
+    // Clip z = A*zv + B, clip w = C*zv + E (view z, the eye looks down -z);
+    // zv + D >= 0 rewritten in clip z and w
+    const C3D_Mtx* p = &s_eye_proj[0];
+    float A = p->r[2].z, B = p->r[2].w, C = p->r[3].z, E = p->r[3].w, D = (float)s_far_dist;
+    if (mode == 2) D *= 1.0f - (float)s_far_clip_overlap * 0.01f;
+    float det = A * E - B * C;
+    if (det == 0.0f) return;
+    float k = (mode == 1 ? 1.0f : -1.0f) * (float)s_far_clip_sign / det;
+    float c[4] = { 0.0f, 0.0f, (E - D * C) * k, (D * A - B) * k };
+    u32 d[4];
+    for (int i = 0; i < 4; i++) d[i] = f32tof24(c[s_far_clip_rev ? 3 - i : i]);
+    GPUCMD_AddWrite(GPUREG_FRAGOP_CLIP, 1);
+    GPUCMD_AddIncrementalWrites(GPUREG_FRAGOP_CLIP_DATA0, d, 4);
+    s_far_clip_on = true;
+}
+
 static bool far_layer_draw(u32 count, const void* indices) {
     if (s_far_frame != s_frame_number) {
         s_far_frame = s_frame_number;
-        s_far_used = s_far_done = false;
+        s_far_used = s_far_done = s_far_t_used = s_far_done2 = false;
     }
-    bool far = s_far_dist > 0 && !s_far_done && !s_raw_draw && s_eye_stereo[0][0] != 0.0f &&
-               g_gx_draw_w > (float)s_far_dist && g_gx.pixel.blend_mode == GX_BM_NONE && g_gx.pixel.z_update &&
-               !s_eye_rebind && !far_capture_quiet();
+    bool beyond = s_far_dist > 0 && !s_raw_draw && s_eye_stereo[0][0] != 0.0f && g_gx_draw_w > (float)s_far_dist &&
+                  !s_eye_rebind && !far_capture_quiet();
+    bool opaque = g_gx.pixel.blend_mode == GX_BM_NONE && g_gx.pixel.z_update;
+    // Only draws that write colour: one with the colour masked (depth only)
+    // would still mark the stencil over the layer's cleared black, which the
+    // composite then copies into the eyes (a "missing polygon", user 2026-12-21)
+    if (beyond && !g_gx.pixel.color_update) {
+        PROF_COUNT("gx.far_layer_nocolor", 1);
+        beyond = false;
+    }
+    // Phase 1 (before the first composite): far opaque draws. Phase 2 (until
+    // the second): far translucent draws, once the layer was used
+    // S3D_FAR_PHASE2 (testing, live): 0 keeps far translucent draws in the eyes
+    static int phase2_on = 1;
+    CFG_LIVE(phase2_on, cfg_int("S3D_FAR_PHASE2", 1));
+    bool phase2 = phase2_on && s_far_done && !s_far_done2 && s_far_used;
+    bool far = beyond && (phase2 ? !opaque : !s_far_done && opaque);
+    CFG_LIVE(s_far_split, cfg_int("S3D_FAR_SPLIT", 1));
+    CFG_LIVE(s_far_clip_sign, cfg_int("S3D_FAR_CLIP_SIGN", -1));
+    CFG_LIVE(s_far_clip_rev, cfg_int("S3D_FAR_CLIP_REV", 0));
+    CFG_LIVE(s_far_clip_overlap, cfg_int("S3D_FAR_CLIP_OVERLAP", 10));
+    bool straddle = !far && s_far_split && s_far_dist > 0 && !s_raw_draw && s_eye_stereo[0][0] != 0.0f &&
+                    g_gx_draw_w <= (float)s_far_dist && g_gx_draw_wfar > (float)s_far_dist &&
+                    opaque && g_gx.pixel.color_update && !s_far_done && !s_eye_rebind && !far_capture_quiet() &&
+                    s_eye_proj[0].r[3].z != 0.0f;
     bool bound = gx_far_layer_bound();
-    if (!far) {
+    if (!far && !straddle) {
         if (bound) {
             gx_far_layer_bind(false);
             C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
@@ -725,12 +798,27 @@ static bool far_layer_draw(u32 count, const void* indices) {
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_loc_projection, &s_eye_proj[0]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_stereo, s_eye_stereo[0][0], s_eye_stereo[0][1], s_eye_stereo[0][2],
                   s_eye_stereo[0][3]);
-    C3D_StencilTest(true, GPU_ALWAYS, 1, 0xFF, 0xFF);
+    C3D_StencilTest(true, GPU_ALWAYS, phase2 ? 2 : 1, 0xFF, 0xFF);
     C3D_StencilOp(GPU_STENCIL_KEEP, GPU_STENCIL_KEEP, GPU_STENCIL_REPLACE);
+    if (straddle && s_far_split != 3) far_clip(2);
     prune_state();
     gx_gpu_sync_before_draw();
     C3D_DrawElementsFast(count, C3D_UNSIGNED_SHORT, indices);
-    PROF_COUNT("gx.far_layer_draws", 1);
+    if (straddle) {
+        // The near part: the caller draws the eyes, then turns the plane off
+        gx_far_layer_bind(false);
+        C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
+        if (s_far_split != 2) far_clip(1);
+        else far_clip(0);
+        PROF_COUNT("gx.far_layer_straddles", 1);
+        return false;
+    }
+    if (phase2) {
+        s_far_t_used = true;
+        PROF_COUNT("gx.far_layer_tdraws", 1);
+    } else {
+        PROF_COUNT("gx.far_layer_draws", 1);
+    }
     return true;
 }
 
@@ -847,6 +935,7 @@ static void draw_eyes(u32 count, const void* indices) {
         if (s_reuse_on) reuse_record(count, indices);
         C3D_DrawElementsFast(count, C3D_UNSIGNED_SHORT, indices);  // Library path unless S3D_C3D_FAST has 1
     }
+    if (s_far_clip_on) far_clip(0);
     if (s_eye_rebind) {
         for (int u = 0; u < GX_PICA_TEX_UNITS; u++) {
             if (s_unit_copy[0][u]) bind_unit(u, s_unit_copy[0][u], 0);
@@ -2477,7 +2566,8 @@ void gx_render_flush_new_writes(void) {
 
 void gx_render_frame_end(void) {
     report_vertex_work();
-    gx_far_composite();  // Fallback: the composite point was not reached this frame
+    gx_far_composite();   // Fallbacks: the composite points were not reached this frame
+    gx_far_composite2();
     gx_render_flush();
     gx_copy_frame_end();
     reuse_check();
@@ -4997,12 +5087,10 @@ static void far_clear(void) {
     PROF_COUNT("gx.far_layer_clears", 1);
 }
 
-void gx_far_composite(void) {
-    if (s_far_frame != s_frame_number || !s_far_used || s_far_done) {
-        s_far_done = true;
-        return;
-    }
-    s_far_done = true;
+// pass 1: the far opaque layer (stencil >= 1) into the eyes, then eye 0's
+// whole image into the layer for phase 2. pass 2: the pixels phase 2 drew
+// (stencil 2)
+static void far_composite_pass(int pass) {
     if (gx_far_layer_bound()) gx_far_layer_bind(false);
     C3D_Tex* tex = gx_far_layer_tex();
     void* depth = gx_far_layer_depth();
@@ -5056,11 +5144,49 @@ void gx_far_composite(void) {
     C3D_TexEnvBufUpdate(C3D_Both, 0);
     gx_tev_hw_invalidate();
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
-    C3D_AlphaTest(true, GPU_GREATER, 0);
+    C3D_AlphaTest(true, GPU_GREATER, pass == 2 ? 1 : 0);
     C3D_StencilTest(false, GPU_ALWAYS, 0, 0xFF, 0xFF);
     const GxOutVertex* batch = &s_vbuf[s_batch_vstart];
     far_draw_quad(batch, idx, s_eye_y[0], 1);
     far_draw_quad(batch, idx + 6, s_eye_y[1], 1);
     far_restore();
-    PROF_COUNT("gx.far_layer_composites", 1);
+    if (pass == 1) {
+        // Eye 0's finished image (near and far) into the layer's colour, so
+        // the far translucent draws of phase 2 blend over the real background
+        // (the layer keeps its far-only depth and stencil). Queued after the
+        // composite draws, before the next ones; 240-wide eye rows into the
+        // 256-wide layer: 30 tiles per row in, 32 out
+        u8* src = gx_eye_color_buf(s_eye_y[0]);
+        if (src && gx_far_layer_scale() == 1 && tex->fmt == GPU_RGBA8) {
+            if (gx_render_has_drawn()) {
+                C3D_FrameSplit(0);
+                gx_render_clear_drawn();
+            }
+            u32 line = 240 * 32, out_gap = (256 - 240) * 32;
+            gx_c3d_tex_invalidate();
+            GX_TextureCopy((u32*)src, GX_BUFFER_DIM(line >> 4, 0), (u32*)tex->data, GX_BUFFER_DIM(line >> 4, out_gap >> 4),
+                           line * (400 / 8), GX_TRANSFER_RAW_COPY(1));
+            PROF_COUNT("gx.far_layer_eye0_copies", 1);
+        }
+    }
+    if (pass == 2) PROF_COUNT("gx.far_layer_composites2", 1);  // (one call site per counter)
+    else PROF_COUNT("gx.far_layer_composites", 1);
+}
+
+void gx_far_composite(void) {
+    if (s_far_frame != s_frame_number || !s_far_used || s_far_done) {
+        s_far_done = true;
+        return;
+    }
+    s_far_done = true;
+    far_composite_pass(1);
+}
+
+void gx_far_composite2(void) {
+    if (s_far_frame != s_frame_number || !s_far_t_used || s_far_done2) {
+        s_far_done2 = true;
+        return;
+    }
+    s_far_done2 = true;
+    far_composite_pass(2);
 }

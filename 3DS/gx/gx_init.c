@@ -1129,6 +1129,12 @@ void gx_far_layer_create(void) {
 
 int gx_far_layer_scale(void) { return far_scale; }
 
+// Colour buffer of the eye drawn at viewport y (0 or 400) in the stereo target
+void* gx_eye_color_buf(int vy) {
+    if (!big_target) return NULL;
+    return (u8*)big_target->frameBuf.colorBuf + (vy ? C3D_CalcColorBufSize(240, 400, GPU_RB_RGBA8) : 0);
+}
+
 // Is the far layer the target being drawn on now?
 bool gx_far_layer_bound(void) {
     const C3D_FrameBuf* fb = C3D_GetFrameBuf();

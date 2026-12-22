@@ -172,6 +172,8 @@ manual void gx_offscreen_end(void)
 cmd void gx_draw_discard(bool on)
 # Far layer prototype (S3D_FAR_LAYER): composite point, after the game's opaque objects
 cmd void gx_far_composite(void)
+# Far layer: second composite (translucent far draws), after the game's transparent pass
+cmd void gx_far_composite2(void)
 # Fur / grass budgets and "3D: reduced" (game thread): stereo unless a HUD or
 # offscreen pass is open, which the render thread toggles; answered from the
 # frame's stereo flag and the recorder's pass tracking

@@ -66,3 +66,9 @@ s|^        drawSkyStars();$|        if (port_stars_enabled()) drawSkyStars();|
 void gx_far_composite(void);
 s|^    renderObjects(buf);$|    renderObjects(buf);\
     gx_far_composite();|
+# Far layer, second pass: the far translucent draws of the transparent pass
+# went into the layer (against the far depth); composite them before the HUD
+1i\
+void gx_far_composite2(void);
+s|^    sceneDrawTransparentPolys();$|    sceneDrawTransparentPolys();\
+    gx_far_composite2();|

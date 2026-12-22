@@ -497,6 +497,7 @@ void gx_render_draw_cached_dynamic16(const GxOutVertex* verts, const GxDyn16Vert
 void* gx_render_alloc_dynamic(u32 bytes);
 u32 gx_render_frame_number(void);
 extern float g_gx_draw_w;  // Nearest view distance of the cached draw being submitted, 0 = unknown
+extern float g_gx_draw_wfar;  // Farthest view distance of the same, 0 = unknown
 bool gx_render_dumping(void);  // Capture ID pass / batch dump frame
 
 // GPU fence (gx_init.c, PIPELINE_PLAN.md). With S3D_GPU_PIPELINE the GPU can
@@ -583,7 +584,9 @@ bool gx_far_layer_bound(void);
 bool gx_far_layer_bind(bool on);
 void gx_far_layer_create(void);
 int gx_far_layer_scale(void);  // 1 full, 2 half resolution
-void gx_far_composite(void);        // Mode 2: the rewrite fit and the program compiled exactly
+void gx_far_composite(void);
+void gx_far_composite2(void);
+void* gx_eye_color_buf(int vy);        // Mode 2: the rewrite fit and the program compiled exactly
 bool gx_tev_reads_ch1_color(void);
 
 // gx_tex.c

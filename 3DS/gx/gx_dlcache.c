@@ -1413,6 +1413,17 @@ static float near_w(const DlEntry* e, const float m[3][4]) {
     return -z - e->bs[3] * sqrtf(s);
 }
 
+// Farthest view distance of the bounding sphere (the far layer's straddle test)
+static float far_w(const DlEntry* e, const float m[3][4]) {
+    float z = m[2][0] * e->bs[0] + m[2][1] * e->bs[1] + m[2][2] * e->bs[2] + m[2][3];
+    float s = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        float l = m[0][c] * m[0][c] + m[1][c] * m[1][c] + m[2][c] * m[2][c];
+        if (l > s) s = l;
+    }
+    return -z + e->bs[3] * sqrtf(s);
+}
+
 static void entry_sphere(DlEntry* e, const DlRecorder* rec) {
     float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f }, r2 = 0.0f;
     for (u32 i = 0; i < rec->vcount; i++)
@@ -1818,7 +1829,10 @@ static bool play_entry(const DlEntry* e) {
             const DlSegment* seg = &e->segs[op->offset];
             if (!seg->icount) continue;
             GX_PROF_ZONE("gx.dl.segment");
-            if (e->bs_mtx <= 27) g_gx_draw_w = near_w(e, (const float(*)[4])g_gx.xf_mtx[e->bs_mtx]);
+            if (e->bs_mtx <= 27) {
+                g_gx_draw_w = near_w(e, (const float(*)[4])g_gx.xf_mtx[e->bs_mtx]);
+                g_gx_draw_wfar = far_w(e, (const float(*)[4])g_gx.xf_mtx[e->bs_mtx]);
+            }
             if (s_lod_dist > 0 && g_gx_draw_w > (float)s_lod_dist) PROF_COUNT("dl.far_tris", seg->icount / 3);
             const u16* lod = !dyn16 && !dyn ? lod_pick((DlEntry*)e, op->offset) : NULL;
             if (lod) {
@@ -1849,7 +1863,7 @@ static bool play_entry(const DlEntry* e) {
             gx_vtx_exec_command(e->list, e->nbytes, op->offset);
         }
     }
-    g_gx_draw_w = 0.0f;
+    g_gx_draw_w = g_gx_draw_wfar = 0.0f;
     s_dlcp_play_draws += svcGetSystemTick() - t_d;
     PROF_COUNT("dl.replay_ops", e->op_count);
     PROF_COUNT("dl.replay_segments", e->seg_count);
@@ -2014,16 +2028,19 @@ void gx_dlbatch_flush(void) {
             g_gx.posmtx_rows |= touched;
             g_gx.dirty |= GX_DIRTY_POSMTX;
             g_gx_draw_w = 1e9f;
+            g_gx_draw_wfar = 0.0f;
             for (u32 c = 0; c < m; c++) {
                 float w = near_w(e, (const float(*)[4])s_dlb.mats[(i + c) * s]);
                 if (w < g_gx_draw_w) g_gx_draw_w = w;
+                w = far_w(e, (const float(*)[4])s_dlb.mats[(i + c) * s]);
+                if (w > g_gx_draw_wfar) g_gx_draw_wfar = w;
             }
             if (e->pverts)
                 gx_render_draw_cached_packed(e, (const GxPackedVertex*)e->bt_mem, e->bt_idx, m * ic,
                                              e->pack_pos_scale, e->pack_tc_scale, 0);
             else
                 gx_render_draw_cached(e, (const GxOutVertex*)e->bt_mem, e->bt_idx, m * ic, 0);
-            g_gx_draw_w = 0.0f;
+            g_gx_draw_w = g_gx_draw_wfar = 0.0f;
             draws++;
         }
         PROF_COUNT("dlb.batches", 1);
