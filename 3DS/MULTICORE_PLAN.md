@@ -5165,3 +5165,19 @@ fixed clear are still to be checked.
 **Captures:** the game's L+R+SELECT mark takes a render capture, which still
 froze the console with the layer on (frame begin waited 10.9 s on the fence).
 The capture guard does not prevent it.
+
+### Per-pixel channel 0 back to off (2026-12-22, build 84474125)
+
+With S3D_FRAG_CH0=1 (the default since a828b18), Fox and the dinosaurs at the
+hub went dark now and then, all at once, then lit again. Bisected live with the
+user: the pre-loop build (6faece0) and S3D_FRAG_CH0=0 on the current build do
+not show it, the far layer and S3D_ANIM_LOD are not involved. Default now 0
+(costs the ~0.55 ms it saved in 3D); the user confirmed in 2D and 3D. Cause
+not found. Suspect: the per-draw decision (gx_render_prepare, re-made only on
+TEV / TEX / TEXMTX / LIGHT changes) reads state of the previous draw.
+
+Also seen on the way, both still open:
+- Settings > Object distance Low (S3D_LOD=0, 30% ranges): objects in the
+  fade band before their cut darken instead of fading (the user's palm tree).
+- With the far layer on and vertex lighting (S3D_FRAG_CH0=0), everything went
+  dark; with the layer off it looked fine.

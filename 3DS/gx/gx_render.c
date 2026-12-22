@@ -3175,13 +3175,15 @@ static bool ch0_angle_spots(void) {
 // With channel 1 specular in the same environment (s_frag_spec) both
 // channels' lights must fit the SPEC_LIGHTS slots, and channel 0 must not
 // need the spotlight LUT on the input the specular N.H uses.
-// S3D_FRAG_CH0: 0 off, 1 register materials (default since the user's check),
+// S3D_FRAG_CH0: 0 off (default), 1 register materials,
 // 2 also vertex color materials (mode 2: one more combiner stage, see
 // gx_tev.c frag_rewrite). Returns the mode for the current channel 0.
 static int frag_ch0_mode(void) {
-    // Default 1: no visible change at the live hub (user check 2026-12-20)
-    static int on = 1;
-    CFG_LIVE(on, cfg_int("S3D_FRAG_CH0", 1));
+    // Default 0 (was 1 after the user's hub check of 2026-12-20): with it on,
+    // Fox and the dinosaurs went dark now and then (user 2026-12-22, the
+    // pre-loop build and S3D_FRAG_CH0=0 live do not show it). Cause not found
+    static int on = 0;
+    CFG_LIVE(on, cfg_int("S3D_FRAG_CH0", 0));
     if (!on || g_gx.num_chans < 1) return 0;
     const GxChannel* cc = &g_gx.chan[0];
     const GxChannel* ac = &g_gx.chan[2];
