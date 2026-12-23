@@ -607,11 +607,10 @@ void gx_capture_frame(const C3D_FrameBuf* fb, int top_mode, bool lowres) {
         // a single BMP (reflect_copy.bmp), to compare its orientation to the screen
         if (cfg_bool("S3D_DBG_WATER_MTX", false)) gx_copy_dump_screen();
         write_info(fb, top_mode, lowres, dmin, dmax);
-        // S3D_CAP_LITE: 1 the marked frame only (colour, both eyes, depth; no
-        // pass frames), 0 all passes, -1 (default) lite while the far layer
-        // exists: captures with it froze the console (user 2026-12-22)
-        int lite = cfg_int("S3D_CAP_LITE", -1);
-        if (lite < 0) lite = gx_far_layer_tex() != NULL;
+        // S3D_CAP_LITE: 1 (default) the marked frame only (colour, both eyes,
+        // depth; no pass frames), 0 all passes. The pass frames froze the
+        // console, with the far layer and without it (2026-12-22)
+        int lite = cfg_int("S3D_CAP_LITE", 1);
         if (lite) {
             g_gx_cap_mode = GX_CAP_NONE;
             LOG_WARN("capture", "lite capture (marked frame only), files land in %s (background)", s_dir);

@@ -5212,3 +5212,12 @@ build B57F6F85 (not looked at).
 Tools added for this work: the net server's /screenshots route (the newest
 Home-menu screenshots), color_right.bmp in captures, lite captures while the
 layer exists (S3D_CAP_LITE), spot `arch` saved on the SD.
+
+### The "Object distance fade darkens" report was per-pixel lighting (2026-12-22)
+
+With S3D_FRAG_CH0=0 from boot (the v0.5 default) and Object distance Low, the
+user's palm no longer darkens. The game's distance fade (renderAlpha, shader.c)
+only scales alpha and blends; the darkening was the per-pixel channel 0 bug.
+The earlier check that seemed to rule it out switched S3D_FRAG_CH0 live, which
+is unreliable. Captures are now lite by default (S3D_CAP_LITE=1): the pass
+frames froze the console without the far layer too.
