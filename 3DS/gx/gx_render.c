@@ -3199,6 +3199,19 @@ static float clamp1(float v) {
 // colour is zero, so diffuse and specular lights can share one environment:
 // the PICA sums the diffuse terms into the primary and the specular terms
 // into the secondary fragment colour.
+// Fragment light positions past this become directions (float16 range, put_light)
+#define FRAG_LIGHT_POS_MAX 60000.0f
+static int s_frag_far, s_frag_far_dist = 200;  // S3D_FRAG_FAR / S3D_FRAG_FAR_DIST (put_light)
+// S3D_FRAG_AMB (live): channel 0's ambient in per-pixel lighting. 1
+// (default) = an extra light with only an ambient color
+// (setup_diffuse_lights); 0 = the material's emission (the light
+// environment's global ambient). The console does not add the emission:
+// with 0 every surface in shade came out black there (Fox, whose lighting is
+// a 32x32 render of a lit sphere, the warp statue), while Azahar adds it.
+// Console A/B at the statue spot (2026-12-31): the sphere render is 195 / 103
+// mean with 1, as with vertex lighting, and 100 / 53 with 0
+static int s_frag_amb = 1;
+
 static void put_light(int n, const GxChannel* ch, const GxLight* l, bool diffuse) {
     C3D_Light* pl = &s_spec_light[n];
     float scale = 1.0f;
@@ -3211,7 +3224,32 @@ static void put_light(int n, const GxChannel* ch, const GxLight* l, bool diffuse
         C3D_LightPosition(pl, &dir);
         sp = spec_sp_entry(SPEC_LUT_SPEC, l->a, l->k);
     } else {
+        // The PICA keeps fragment light positions as float16 (largest value
+        // 65504). The game puts its "sun" lights far away (at the hub up to
+        // ~7.5e4 view-space units, moving with the time of day and the
+        // camera): past the range Azahar loses the light and the console
+        // saturates it (the sphere render behind Fox's lighting came out
+        // flat / white). S3D_FRAG_FAR (live): 0 (default) pulls the light in
+        // along the same line to the edge of the range (the direction to a
+        // pixel 1000 units from the camera changes by ~1 degree); 1 sends it
+        // as a directional light. Both look the same on the console.
+        // Console experiments (2026-12-31): 2 pulls the light in to
+        // S3D_FRAG_FAR_DIST (200) instead, 3 leaves it as it is (the old
+        // overflow)
+        int far_mode = s_frag_far;
+        float lim = far_mode == 2 ? (float)s_frag_far_dist : FRAG_LIGHT_POS_MAX;
+        float m = fmaxf(fabsf(l->pos[0]), fmaxf(fabsf(l->pos[1]), fabsf(l->pos[2])));
         C3D_FVec pos = FVec4_New(l->pos[0], l->pos[1], l->pos[2], 1.0f);
+        if (m > lim && far_mode != 3) {
+            if (far_mode == 1) {
+                float len = sqrtf(l->pos[0] * l->pos[0] + l->pos[1] * l->pos[1] + l->pos[2] * l->pos[2]);
+                pos = FVec4_New(l->pos[0] / len, l->pos[1] / len, l->pos[2] / len, 0.0f);
+            } else {
+                float f = lim / m;
+                pos = FVec4_New(l->pos[0] * f, l->pos[1] * f, l->pos[2] * f, 1.0f);
+            }
+            PROF_COUNT("gx.fraglight_far", 1);
+        }
         C3D_LightPosition(pl, &pos);
         if (ch->attn_fn == GX_AF_SPOT) {
             if (l->a[0] != 1.0f || l->a[1] != 0.0f || l->a[2] != 0.0f) {
@@ -3227,6 +3265,7 @@ static void put_light(int n, const GxChannel* ch, const GxLight* l, bool diffuse
     }
     float r = clamp1(color_f(l->color.r) * scale), g = clamp1(color_f(l->color.g) * scale),
           b = clamp1(color_f(l->color.b) * scale);
+    C3D_LightAmbient(pl, 0.0f, 0.0f, 0.0f);  // The slot may have been the ambient light
     if (diffuse) {
         C3D_LightDiffuse(pl, r, g, b);
         C3D_LightSpecular0(pl, 0.0f, 0.0f, 0.0f);
@@ -3300,15 +3339,17 @@ static bool ch0_angle_spots(void) {
 // With channel 1 specular in the same environment (s_frag_spec) both
 // channels' lights must fit the SPEC_LIGHTS slots, and channel 0 must not
 // need the spotlight LUT on the input the specular N.H uses.
-// S3D_FRAG_CH0: 0 off (default), 1 register materials,
+// S3D_FRAG_CH0: 0 off, 1 register materials (default),
 // 2 also vertex color materials (mode 2: one more combiner stage, see
 // gx_tev.c frag_rewrite). Returns the mode for the current channel 0.
 static int frag_ch0_mode(void) {
-    // Default 0 (was 1 after the user's hub check of 2026-12-20): with it on,
-    // Fox and the dinosaurs went dark now and then (user 2026-12-22, the
-    // pre-loop build and S3D_FRAG_CH0=0 live do not show it). Cause not found
-    static int on = 0;
-    CFG_LIVE(on, cfg_int("S3D_FRAG_CH0", 0));
+    // Default 1. It was 0 from 2026-12-22 to 2026-12-31: Fox, the
+    // dinosaurs and other things in shade went dark. Causes: the console does
+    // not add the material emission we used for the ambient (S3D_FRAG_AMB),
+    // and the far "sun" lights overflowed the float16 light position
+    // (put_light, FRAG_LIGHT_POS_MAX)
+    static int on = 1;
+    CFG_LIVE(on, cfg_int("S3D_FRAG_CH0", 1));
     if (!on || g_gx.num_chans < 1) return 0;
     const GxChannel* cc = &g_gx.chan[0];
     const GxChannel* ac = &g_gx.chan[2];
@@ -3377,8 +3418,33 @@ static void setup_diffuse_lights(bool white, bool spec) {
                     spec && c1->diff_fn != GX_DF_NONE ? &s_spec_d0 : NULL);
     C3D_LightEnvLut(&s_fog_env, GPU_LUT_SP, spec && c1->attn_fn == GX_AF_SPEC ? GPU_LUTINPUT_NH : GPU_LUTINPUT_SP,
                     true, NULL);
+    // S3D_FRAG_AMB=1: the ambient as an extra light's ambient color instead of
+    // the emission (primary += material ambient * light ambient on every
+    // pixel). The environment's own ambient stays 0 (fog_env_init: the fog
+    // light's primary color must not get a constant added), so the material
+    // ambient only scales the lights' ambient colors
+    bool amb_light = s_frag_amb == 1;
+    if (amb_light) {
+        mtl.ambient[0] = color_f(m.b);
+        mtl.ambient[1] = color_f(m.g);
+        mtl.ambient[2] = color_f(m.r);
+        mtl.emission[0] = mtl.emission[1] = mtl.emission[2] = 0.0f;
+        C3D_LightEnvMaterial(&s_fog_env, &mtl);
+    }
     int n = put_channel_lights(0, 0, true, GX_NUM_LIGHTS - 1);
     if (spec) n = put_channel_lights(n, 1, false, GX_NUM_LIGHTS);
+    if (amb_light && n < SPEC_LIGHTS) {
+        C3D_Light* al = &s_spec_light[n++];
+        C3D_FVec dir = FVec4_New(0.0f, 0.0f, 1.0f, 0.0f);
+        C3D_LightPosition(al, &dir);
+        C3D_LightAmbient(al, color_f(a.r), color_f(a.g), color_f(a.b));
+        C3D_LightDiffuse(al, 0.0f, 0.0f, 0.0f);
+        C3D_LightSpecular0(al, 0.0f, 0.0f, 0.0f);
+        C3D_LightSpotEnable(al, false);
+        C3D_LightDistAttnEnable(al, false);
+        C3D_LightEnable(al, true);
+        PROF_COUNT("gx.fragch0_amblight", 1);
+    }
     for (; n < SPEC_LIGHTS; n++) C3D_LightEnable(&s_spec_light[n], false);
 }
 
@@ -3396,6 +3462,19 @@ static void apply_light_env(bool lights_changed) {
     // material), +2 with ch1 specular in the same environment
     static int s_spec_mode = -1;
     bool want = s_frag_spec || s_dbg_fraglit || s_frag_pri;
+    // A change of the far-light mode rebuilds the environment (a frozen scene
+    // never changes its lights)
+    static int far_seen = -1, dist_seen = -1;
+    CFG_LIVE(s_frag_far, cfg_int("S3D_FRAG_FAR", 0));
+    CFG_LIVE(s_frag_far_dist, cfg_int("S3D_FRAG_FAR_DIST", 200));
+    CFG_LIVE(s_frag_amb, cfg_int("S3D_FRAG_AMB", 1));
+    static int amb_seen = -1;
+    if (s_frag_far != far_seen || s_frag_far_dist != dist_seen || s_frag_amb != amb_seen) {
+        far_seen = s_frag_far;
+        dist_seen = s_frag_far_dist;
+        amb_seen = s_frag_amb;
+        lights_changed = true;
+    }
     int mode = s_frag_pri ? (s_frag_pri == 2 ? 3 : 2) + (s_frag_spec ? 2 : 0) : s_dbg_fraglit ? 1 : 0;
     if (want) {
         if (!s_spec_ready) spec_env_init();
@@ -3409,7 +3488,14 @@ static void apply_light_env(bool lights_changed) {
         disable_spec_lights();
         s_spec_on = false;
     }
-    if (s_fog_env_ready) C3D_LightEnable(&s_fog_light, s_fog_lit);
+    // S3D_FRAG_AMB=1 gives the material an ambient color, which the fog light
+    // (ambient 1) would add to the per-pixel draw: keep it off there
+    bool fog_light = s_fog_lit;
+    if (s_frag_pri && s_frag_amb == 1 && fog_light) {
+        PROF_COUNT("gx.fragch0_foglit", 1);
+        fog_light = false;
+    }
+    if (s_fog_env_ready) C3D_LightEnable(&s_fog_light, fog_light);
     C3D_LightEnvBind(s_fog_lit || want ? &s_fog_env : NULL);
     C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_fraglit, s_frag_spec || s_dbg_fragnq || s_frag_pri);
     C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_nrmout, false);

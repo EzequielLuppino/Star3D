@@ -364,6 +364,13 @@ and a step.
   three after the touch UI (citro2d left a system-font glyph sheet bound).
 - **Caches**: Azahar doesn't model them, so missing `GSPGPU_FlushDataCache`
   calls only show on hardware.
+- **Fragment lighting global ambient** (2026-12-31, per-pixel channel 0):
+  the material emission (citro3d puts emission + material ambient x
+  environment ambient into GPUREG_LIGHTING_AMBIENT) is added by Azahar but
+  not by the console in our setup: surfaces in shade went black. Put an
+  ambient term in a light's ambient color instead (S3D_FRAG_AMB). Also,
+  light positions are float16: past 65504 Azahar drops the light and the
+  console saturates it.
 - **Reported by CitroGX, not seen here yet** (CITROGX_NOTES.md section 4,
   from the book's console tests): (1) a combiner stage after stage 0 that
   reads three different inputs from the vertex color and the textures reads

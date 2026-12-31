@@ -5242,3 +5242,36 @@ Details and the console checks still to do are in CITROGX_NOTES.md.
 - Console-only faults from the book: TEV stages with three raster inputs
   after stage 0 are split (`S3D_TEV_RAS3`), texels past 32,768 are reported
   with `S3D_DBG_UV=1`. Neither showed up in Azahar.
+
+### Per-pixel channel 0 darkening: found and fixed (2026-12-31)
+
+With S3D_FRAG_CH0=1, Fox, the dinosaurs and other things in shade went dark
+on the console. Fox's model is not lit itself: the game renders a lit sphere
+into 32x32 textures every frame and Fox samples them by normal. That sphere
+draw (two clamped lights, register material and ambient) is one of the draws
+lit per pixel. Two separate faults:
+
+1. **The console does not add the material emission.** We gave the PICA the
+   ambient as the material's emission (the light environment's global
+   ambient register). Azahar adds it; the console does not, so everything
+   facing away from the lights came out black. Fix (S3D_FRAG_AMB, live,
+   default 1): an extra light that has only an ambient color (material
+   ambient x light ambient = GX material x ambient), the environment's own
+   ambient left at 0. Console, warp statue spot (build 74BFBFAB): the sphere
+   renders average 195 / 103 with the fix and 100 / 53 without; vertex
+   lighting gives 195 / 103. Fox and the statue look like vertex lighting
+   again. Gotcha found on the way: the fog relies on that global ambient
+   being 0 (fog_env_init); setting it to 1 fogged the whole frame lavender.
+2. **Far lights overflow float16.** The sphere's "sun" lights sit at about
+   (-8.5e3, 6.6e4, 7.5e4) view-space units and move with the time of day;
+   citro3d gives the PICA light positions as float16 (largest 65504). Azahar
+   then drops the light (flat ambient sphere), the console saturates it
+   (white sphere). Fix (put_light, FRAG_LIGHT_POS_MAX 60000): such a light
+   is pulled in along the same line (S3D_FRAG_FAR=0; 1 = directional, which
+   looks the same on the console; 2 = pull in to S3D_FRAG_FAR_DIST; 3 = old
+   behavior). Counter `gx.fraglight_far`.
+
+Azahar could only show fault 2, which is why it seemed fixed there first.
+S3D_FRAG_CH0 defaults to 1 again (about -0.55 ms of frame in 3D at the hub,
+measured 2026-12-20). Console build 248DF5E4 has both fixes as defaults; the user confirmed
+Fox, the dinosaurs, the statue and the palm stay lit.
