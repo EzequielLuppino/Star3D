@@ -16,11 +16,13 @@
                       ; zw = phases (half-periods / 2 + 0.5)
 .fvec stereo          ; close-up clamp (STEREO_PLAN.md): x = eye*sep, y = -conv, z = -C, w = 0
 .fvec fadeconst       ; water reflection fade threshold (S3D_WATER_FADE_AT); unused here, keeps the layout
-.fvec lightpos[7]     ; view-space light positions; w: in channel 0's color light mask
-.fvec lightdir[7]     ; spot directions; w: in channel 0's alpha light mask
-.fvec lightcol[7]     ; light colors (0-1)
-.fvec lighta[7]       ; angle attenuation a0, a1, a2; w: specular (GX_AF_SPEC)
-.fvec lightk[7]       ; distance attenuation k0, k1, k2; w: diffuse clamp (1) or none (0)
+.fvec lightdata[36]   ; channel 0's lights, four in each group (gx_render.c upload_lighting):
+                      ; group g at 18g holds one vector per quantity with one light in each
+                      ; component (x = the group's first light): +0..2 view-space position
+                      ; x / y / z, +3..5 spot direction x / y / z, +6..8 angle attenuation
+                      ; a0 / a1 / a2, +9..11 distance attenuation k0 / k1 / k2, +12 specular
+                      ; (GX_AF_SPEC) 1 / 0, +13 diffuse clamp 1 / none 0; +14..17 the color
+                      ; of each light (rgb times "in the color mask", a times "in the alpha mask")
 .fvec matreg          ; channel 0 material register color (0-1)
 .fvec ambreg          ; channel 0 ambient register color (0-1)
 .fvec chansel         ; x: material from vertex (rgb), y: material from vertex (alpha),
@@ -32,7 +34,7 @@
                       ; no divide. Declared first so unlit and warp place them at the same
                       ; registers (b0-b2). The last bool must stay below b15: b15 does not
                       ; work as a vertex shader bool on real hardware (it read as set)
-.bool lighten[8]      ; light enabled in channel 0's color or alpha light mask
+.bool lightgrp[2]     ; light group 0 (lights 1-4) / group 1 (lights 5-8) has a light
 .bool lighting        ; any lighting enabled
 .bool warpon          ; some slot has a warp amplitude
 .bool fraglit         ; fragment lighting evaluates channel 1 (specular): needs the
@@ -44,12 +46,11 @@
 .alias  zeros     myconst.xxxx
 .alias  ones      myconst.yyyy
 .alias  inv255    myconst.zzzz
-.constf myconst2(0.00006103515625, 2.0, 0.5, 0.0)
+.constf myconst2(0.00006103515625, 2.0, 0.5, 18.0)
 .alias  inv16384  myconst2.xxxx
 .alias  twos      myconst2.yyyy
 .alias  halfs     myconst2.zzzz
-.constf lightidx(2.0, 3.0, 4.0, 5.0)
-.constf lightidx2(6.0, 7.0, 0.0, 0.0)
+.alias  lightstride myconst2.wwww
 
 ; Outputs
 .out outpos position
@@ -287,14 +288,6 @@
 ; GX lighting channel 0 (color and alpha).
 ; In: r1 = view-space position, r4 = vertex color (0-1), a0.x = matrix row.
 .proc light
-	; View-space normal (the position matrix stands in for the normal matrix)
-	dp3 r5.x, posmtx[a0.x], innrm
-	dp3 r5.y, posmtx[a0.x+1], innrm
-	dp3 r5.z, posmtx[a0.x+2], innrm
-	dp3 r6.x, r5, r5
-	rsq r6.x, r6.x
-	mul r5.xyz, r5.xyz, r6.xxx
-
 	; material = mix(register, vertex color, chansel.xy)
 	add r7, -matreg, r4
 	mul r7, chansel.xxxy, r7
@@ -305,33 +298,22 @@
 	mul r8, chansel.zzzw, r8
 	add r8, ambreg, r8
 
-	ifu lighten[0]
+	; Most lit draws have no light at all (only the material and the ambient):
+	; the normal is needed only with lights
+	ifu lightgrp[0]
+		; View-space normal (the position matrix stands in for the normal matrix)
+		dp3 r5.x, posmtx[a0.x], innrm
+		dp3 r5.y, posmtx[a0.x+1], innrm
+		dp3 r5.z, posmtx[a0.x+2], innrm
+		dp3 r6.x, r5, r5
+		rsq r6.x, r6.x
+		mul r5.xyz, r5.xyz, r6.xxx
 		mova a0.y, zeros
-		call onelight
-	.end
-	ifu lighten[1]
-		mova a0.y, myconst.yyyy
-		call onelight
-	.end
-	ifu lighten[2]
-		mova a0.y, lightidx.xxxx
-		call onelight
-	.end
-	ifu lighten[3]
-		mova a0.y, lightidx.yyyy
-		call onelight
-	.end
-	ifu lighten[4]
-		mova a0.y, lightidx.zzzz
-		call onelight
-	.end
-	ifu lighten[5]
-		mova a0.y, lightidx.wwww
-		call onelight
-	.end
-	ifu lighten[6]
-		mova a0.y, lightidx2.xxxx
-		call onelight
+		call lightgroup
+		ifu lightgrp[1]
+			mova a0.y, lightstride
+			call lightgroup
+		.end
 	.end
 
 	; out = material * (lit ? clamp(sum) : 1), per rgb / alpha
@@ -343,67 +325,88 @@
 	mul outclr, r7, r9
 .end
 
-; Add light a0.y to r8. r1 = position, r5 = normal.
-; The color and alpha channels each have their own light mask; a light's
-; diffuse and attenuation functions are those of the channel it belongs to
-; (gx_render.c upload_lighting).
-.proc onelight
-	; L = lightpos - pos, d = |L|, L /= d
-	add r10.xyz, lightpos[a0.y], -r1
-	dp3 r11.x, r10, r10          ; d^2
-	rsq r11.y, r11.x             ; 1/d
-	mul r10.xyz, r10.xyz, r11.yyy
-	mul r11.z, r11.x, r11.y      ; d
+; Add the four lights of the group at lightdata[a0.y] to r8. r1 = position,
+; r5 = normal. Each register holds one quantity of the four lights, one light
+; in each component (the CitroGX book, chapter 23 "Four lights in one
+; register"): one instruction does the work of four, where the earlier
+; program had one pass of ~45 instructions per light. The color and alpha
+; channels each have their own light mask, folded into the colors by the CPU;
+; a light's diffuse and attenuation functions are those of the channel it
+; belongs to. A component without a light has color 0 and harmless factors.
+.proc lightgroup
+	; L = lightpos - pos, d^2 = |L|^2, 1/d
+	add r10, lightdata[a0.y], -r1.xxxx
+	add r11, lightdata[a0.y+1], -r1.yyyy
+	add r12, lightdata[a0.y+2], -r1.zzzz
+	mul r13, r10, r10
+	mad r13, r11, r11, r13
+	mad r13, r12, r12, r13
+	rsq r14.x, r13.x
+	rsq r14.y, r13.y
+	rsq r14.z, r13.z
+	rsq r14.w, r13.w
+
+	; N.L with L normalized
+	mul r15, r5.xxxx, r10
+	mad r15, r5.yyyy, r11, r15
+	mad r15, r5.zzzz, r12, r15
+	mul r15, r15, r14
+
+	; spot: cos = -L.dir (L normalized)
+	mul r6, lightdata[a0.y+3], r10
+	mad r6, r11, lightdata[a0.y+4], r6
+	mad r6, r12, lightdata[a0.y+5], r6
+	mul r6, -r6, r14
+
+	; specular: cos = max(N.dir, 0), zero when the surface faces away from the light
+	mul r10, lightdata[a0.y+3], r5.xxxx
+	mad r10, r5.yyyy, lightdata[a0.y+4], r10
+	mad r10, r5.zzzz, lightdata[a0.y+5], r10
+	max r10, zeros, r10
+	slt r11, zeros, r15
+	mul r10, r10, r11
 
 	; diffuse = clamp ? max(N.L, 0) : 1
-	mov r14, lightk[a0.y]
-	dp3 r12.x, r5, r10
-	max r12.y, zeros, r12.x
-	add r12.y, -ones, r12.y
-	mul r12.y, r14.w, r12.y
-	add r12.y, ones, r12.y
+	max r11, zeros, r15
+	add r11, -ones, r11
+	mul r11, lightdata[a0.y+13], r11
+	add r11, ones, r11
 
-	; angle attenuation: a0 + a1*cos + a2*cos^2 with cos = -L.dir (spot) or,
-	; for specular lights, cos = N.H, zero when the surface faces away from
-	; the light; the "distance" polynomial then takes cos as well
-	mov r15, lighta[a0.y]
-	dp3 r13.x, lightdir[a0.y], -r10
-	dp3 r12.z, lightdir[a0.y], r5
-	max r12.z, zeros, r12.z
-	slt r12.x, zeros, r12.x
-	mul r12.z, r12.z, r12.x
 	; select by multiplying with spec / 1 - spec: blending would cancel
-	; catastrophically against the huge d^2 of directional lights
-	add r12.w, ones, -r15.w
-	mul r12.z, r15.w, r12.z
-	mul r13.x, r12.w, r13.x
-	add r13.x, r13.x, r12.z
-	mul r11.z, r12.w, r11.z
-	add r11.z, r11.z, r12.z
-	mul r12.z, r12.z, r12.z
-	mul r11.x, r12.w, r11.x
-	add r11.x, r11.x, r12.z
+	; catastrophically against the huge d^2 of directional lights. For
+	; specular lights the "distance" polynomial takes cos as well
+	mov r12, lightdata[a0.y+12]
+	add r9, ones, -r12
+	mul r10, r12, r10
+	mad r6, r9, r6, r10
+	mul r3, r13, r14
+	mad r3, r9, r3, r10
+	mul r2, r10, r10
+	mad r13, r9, r13, r2
 
-	mul r13.y, r13.x, r13.x
-	mul r13.z, r15.y, r13.x
-	mad r13.z, r15.z, r13.y, r13.z
-	add r13.z, r15.x, r13.z
-	max r13.z, zeros, r13.z
+	; angle attenuation: max(a0 + a1*cos + a2*cos^2, 0)
+	mul r2, r6, r6
+	mul r2, lightdata[a0.y+8], r2
+	mad r2, r6, lightdata[a0.y+7], r2
+	add r2, lightdata[a0.y+6], r2
+	max r2, zeros, r2
 
-	; distance attenuation: k0 + k1*d + k2*d^2
-	mul r13.w, r14.y, r11.z
-	mad r13.w, r14.z, r11.x, r13.w
-	add r13.w, r14.x, r13.w
-	rcp r13.w, r13.w
+	; distance attenuation: 1 / (k0 + k1*d + k2*d^2)
+	mul r3, lightdata[a0.y+10], r3
+	mad r3, r13, lightdata[a0.y+11], r3
+	add r3, lightdata[a0.y+9], r3
+	rcp r14.x, r3.x
+	rcp r14.y, r3.y
+	rcp r14.z, r3.z
+	rcp r14.w, r3.w
 
-	; sum += color * diffuse * attenuation, masked per color / alpha channel
-	mul r12.x, r12.y, r13.z
-	mul r12.x, r12.x, r13.w
-	mov r14.x, lightpos[a0.y].w
-	mov r14.y, lightdir[a0.y].w
-	mul r12.xy, r12.xx, r14.xy
-	mul r15, lightcol[a0.y], r12.xxxy
-	add r8, r8, r15
+	; sum += color * diffuse * angle * distance, one light per component
+	mul r11, r11, r2
+	mul r11, r11, r14
+	mad r8, r11.xxxx, lightdata[a0.y+14], r8
+	mad r8, r11.yyyy, lightdata[a0.y+15], r8
+	mad r8, r11.zzzz, lightdata[a0.y+16], r8
+	mad r8, r11.wwww, lightdata[a0.y+17], r8
 .end
 
 ; Render capture: view-space normal as color (no normal = (0.5, 0.5, 0.5))

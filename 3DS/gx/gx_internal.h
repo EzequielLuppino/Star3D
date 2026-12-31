@@ -510,6 +510,8 @@ void gx_gpu_free_tex(const C3D_Tex* tex, u32 last_used);  // C3D_TexDelete once 
 void gx_gpu_free_vram(void* p, u32 last_used);           // vramFree once frame last_used is done
 bool gx_copy_queue_take(int entries);  // Reserve GX queue entries from this frame's copy budget (gx_copy.c)
 u32 gx_vram_pending_targets(void);   // VRAM still owed to targets made on first use (gx_init.c)
+void gx_tex_vram_frame(void);          // Render frame begin: copy hot textures into VRAM (S3D_TEX_VRAM, gx_tex.c)
+u32 gx_dlcache_vram_yield(u32 bytes);  // Drop least recently drawn list copies for a texture (S3D_TEX_VRAM_FIRST)
 void gx_dlcache_vram_frame(void);      // Render frame begin: copy hot cached lists into VRAM (S3D_DL_VRAM)
 void gx_gpu_wait_idle(void);  // Wait for all submitted GPU work, then free what it released
 bool gx_gpu_reclaim(void);    // Out of memory: wait for the GPU and free deferred memory (true if any)

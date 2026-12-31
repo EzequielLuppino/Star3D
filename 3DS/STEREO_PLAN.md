@@ -123,6 +123,11 @@ dropped, counted (`gx.light8_dropped`) and logged once. If that log line ever
 shows up, revisit (the alternative is packing the stereo values into the
 unused `litsel.zw` for the lit variant instead, keeping 8 lights).
 
+**Update (2026-12-31):** the lights are now packed four to a group
+(`lightdata[36]`, CITROGX_NOTES.md section 2), which has room for all 8
+lights next to `stereo`: nothing is dropped any more. `gx.light8_used` counts
+draws that use the 8th light.
+
 **Runtime cost:** +4 always-executed ALU ops per vertex (add/mul/max/mad) in
 every draw, mono included. The GPU is vertex-bound, so measure with the usual
 A/B runs; if it shows, the obvious follow-up is a conditional (cmp + ifc) so

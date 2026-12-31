@@ -5221,3 +5221,24 @@ only scales alpha and blends; the darkening was the per-pixel channel 0 bug.
 The earlier check that seemed to rule it out switched S3D_FRAG_CH0 live, which
 is unreliable. Captures are now lite by default (S3D_CAP_LITE=1): the pass
 frames froze the console without the far layer too.
+
+### CitroGX ideas: four lights per register, textures in VRAM (2026-12-31)
+
+Details and the console checks still to do are in CITROGX_NOTES.md.
+
+- Vertex lighting packs four lights in each register (default.v.pica
+  `lightgroup`, `lightdata[36]`): ~54 instructions for up to four lights
+  instead of ~45 per light, no normal transform for lit draws without
+  lights, all 8 GX lights. New counters `gx.vidx_l0`..`gx.vidx_l4p`: at the
+  Azahar hub every evaluated light comes from a 2- or 3-light draw. Azahar:
+  the lighting pass and the game's lit 32x32 renders match the old build
+  (within 1/255).
+- Textures in VRAM (`S3D_TEX_VRAM`, live, default 1); they take VRAM from
+  the display list copies first (`S3D_TEX_VRAM_FIRST`). Console (F90B7537),
+  frozen hub: 3D frame 42.17 -> 36.98 ms, GPU 35.52 -> 28.87; 2D GPU
+  24.81 -> 20.68 with the frame unchanged (CPU-bound).
+- Boot shader benchmark (F90B7537): 2 / 4 / 8 lights 0.347 / 0.347 / 0.480
+  us per vertex (039826F3: 0.400 / 0.611 / 1.032); 1 light 0.347 (was 0.298).
+- Console-only faults from the book: TEV stages with three raster inputs
+  after stage 0 are split (`S3D_TEV_RAS3`), texels past 32,768 are reported
+  with `S3D_DBG_UV=1`. Neither showed up in Azahar.

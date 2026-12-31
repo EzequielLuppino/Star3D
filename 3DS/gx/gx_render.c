@@ -138,6 +138,10 @@ static bool s_tc_used[GX_PICA_TEX_UNITS];
 // or general because of a projective q row, a warp or S3D_VSH_LEAN=0
 enum { TC_AFF, TC_AFF_POS, TC_AFF_NRM, TC_GEN_PROJ, TC_GEN_WARP, TC_GEN_OFF, TC_KINDS };
 static u8 s_tc_kind[GX_PICA_TEX_UNITS];
+// Per unit: the bound texture's size and the slot's uploaded u / v rows
+// (upload_unit_texmtx), for the texel range check (uv_texel_check)
+static u16 s_unit_wh[GX_PICA_TEX_UNITS][2];
+static float s_unit_uvrow[GX_PICA_TEX_UNITS][2][4];
 static u8 s_tev_nout;             // PICA combiner stages used by the current TEV program
 static bool s_dbg_idcolor;        // S3D_DBG_IDCOLOR: paint each state change in a color encoding its index
 static int s_dbg_texdump = -1;   // S3D_DBG_TEXDUMP: dump this state's textures on the held frame
@@ -152,9 +156,9 @@ static bool s_map_pool;           // The depth map currently carries the pool bi
 
 // Uniform locations in default.v.pica
 static int s_loc_projection, s_loc_posmtx, s_loc_texmtx;
-static int s_loc_lightpos, s_loc_lightdir, s_loc_lightcol, s_loc_lighta, s_loc_lightk;
+static int s_loc_lightdata;
 static int s_loc_matreg, s_loc_ambreg, s_loc_chansel, s_loc_litsel;
-static int s_loc_lighten, s_loc_lighting, s_loc_texsrc, s_loc_texwarp, s_loc_warpon, s_loc_fraglit, s_loc_nrmout;
+static int s_loc_lightgrp, s_loc_lighting, s_loc_texsrc, s_loc_texwarp, s_loc_warpon, s_loc_fraglit, s_loc_nrmout;
 static int s_loc_tcaff;
 static int s_loc_stereo;
 static int s_loc_fadeconst;
@@ -251,10 +255,9 @@ static C3D_Tex* s_proj_src[2];         // The texture each view shows
 bool gx_render_set_shader(shaderInstance_s* vsh) {
     struct { int* loc; const char* name; } uniforms[] = {
         { &s_loc_projection, "projection" }, { &s_loc_posmtx, "posmtx" }, { &s_loc_texmtx, "texmtx" },
-        { &s_loc_lightpos, "lightpos" }, { &s_loc_lightdir, "lightdir" }, { &s_loc_lightcol, "lightcol" },
-        { &s_loc_lighta, "lighta" }, { &s_loc_lightk, "lightk" }, { &s_loc_matreg, "matreg" },
+        { &s_loc_lightdata, "lightdata" }, { &s_loc_matreg, "matreg" },
         { &s_loc_ambreg, "ambreg" }, { &s_loc_chansel, "chansel" }, { &s_loc_litsel, "litsel" },
-        { &s_loc_lighten, "lighten" }, { &s_loc_lighting, "lighting" }, { &s_loc_texsrc, "texsrc" },
+        { &s_loc_lightgrp, "lightgrp" }, { &s_loc_lighting, "lighting" }, { &s_loc_texsrc, "texsrc" },
         { &s_loc_posscale, "posscale" }, { &s_loc_texwarp, "texwarp" }, { &s_loc_warpon, "warpon" },
         { &s_loc_fraglit, "fraglit" },
         { &s_loc_nrmout, "nrmout" },
@@ -629,6 +632,8 @@ static void reuse_check(void) {
 // GPU is vertex-bound): indices drawn with each shader variant, and with the
 // lit one, indices x lights evaluated. Summed here, logged at the frame end
 static u32 s_vidx[GX_VSH_COUNT], s_vidx_lights;
+// Lit indices by the number of lights the shader evaluates (0, 1, 2, 3, 4+)
+static u32 s_vidx_nl[5];
 // Leaner vertex shaders: indices x texture slots computed, by path (TC_*);
 // indices x slots sampled; indices with slot 1 / slot 2 skipped
 static u32 s_vidx_slot[TC_KINDS], s_vidx_used, s_vidx_skip[GX_PICA_TEX_UNITS];
@@ -645,7 +650,10 @@ static void count_vertex_work(u32 count) {
     int v = state_vsh();
     u32 n = count * (u32)s_eyes;
     s_vidx[v] += n;
-    if (v == GX_VSH_LIT && s_vsh_lit) s_vidx_lights += n * (u32)s_light_count;
+    if (v == GX_VSH_LIT && s_vsh_lit) {
+        s_vidx_lights += n * (u32)s_light_count;
+        s_vidx_nl[s_light_count < 4 ? s_light_count : 4] += n;
+    }
     for (int s = 0; s < GX_PICA_TEX_UNITS; s++) {
         s_vidx_used += s_tc_used[s] ? n : 0;
         if (s > 0 && (s_vsh_lean & 2) && !s_tc_used[s]) s_vidx_skip[s] += n;
@@ -659,6 +667,11 @@ static void report_vertex_work(void) {
     PROF_COUNT("gx.vidx_warp", s_vidx[GX_VSH_WARP]);
     PROF_COUNT("gx.vidx_water", s_vidx[GX_VSH_WATER]);
     PROF_COUNT("gx.vidx_x_lights", s_vidx_lights);
+    PROF_COUNT("gx.vidx_l0", s_vidx_nl[0]);
+    PROF_COUNT("gx.vidx_l1", s_vidx_nl[1]);
+    PROF_COUNT("gx.vidx_l2", s_vidx_nl[2]);
+    PROF_COUNT("gx.vidx_l3", s_vidx_nl[3]);
+    PROF_COUNT("gx.vidx_l4p", s_vidx_nl[4]);
     PROF_COUNT("gx.vidx_skip1", s_vidx_skip[1]);
     PROF_COUNT("gx.vidx_skip2", s_vidx_skip[2]);
     PROF_COUNT("gx.vidx_slots_used", s_vidx_used);
@@ -670,6 +683,7 @@ static void report_vertex_work(void) {
     PROF_COUNT("gx.vidx_gen_off", s_vidx_slot[TC_GEN_OFF]);
     memset(s_vidx, 0, sizeof(s_vidx));
     s_vidx_lights = 0;
+    memset(s_vidx_nl, 0, sizeof(s_vidx_nl));
     s_vidx_used = 0;
     memset(s_vidx_skip, 0, sizeof(s_vidx_skip));
     memset(s_vidx_slot, 0, sizeof(s_vidx_slot));
@@ -1091,6 +1105,10 @@ static void bind_unit(int u, C3D_Tex* t, int eye) {
     // the setting is live, and a previous clamp must not stick to the
     // cached texture entries.
     if (t) t->minLevel = s_tex_res > 0 && (u32)s_tex_res <= t->maxLevel ? (u32)s_tex_res : 0;
+    if (u < GX_PICA_TEX_UNITS) {
+        s_unit_wh[u][0] = t ? t->width : 0;
+        s_unit_wh[u][1] = t ? t->height : 0;
+    }
     C3D_TexBind(u, t);
 }
 
@@ -1481,6 +1499,7 @@ void gx_render_frame_begin(void) {
     gx_tex_frame_begin();
     rtb_mark(6);
     gx_copy_frame_begin();
+    gx_tex_vram_frame();
     gx_dlcache_vram_frame();
     s_drawn = false;
     rtb_mark(7);
@@ -2489,6 +2508,69 @@ static inline const void* gpu_addr(const void* p, ptrdiff_t gpu_delta) {
     return (const u8*)p + gpu_delta;
 }
 
+// Texel range check (S3D_DBG_UV=1, live; CitroGX book chapter 36, "Streaks
+// on a bridge"): the PICA counts the texels of a level with 16 bits, so a
+// coordinate past texel 32,768 stops changing and the pixels near the camera
+// show long streaks. Azahar does not model it. For each affine slot that
+// samples the vertex texcoords, the draw's coordinate range (u/v rows times
+// the corners of the input box) is scaled to texels; counters
+// gx.uv_over_draws (past 32,768), gx.uv_over_fixable (the range itself is
+// shorter, so an integer shift of the whole draw would fix it), log lines for
+// the first S3D_DBG_UV_LOG (8) draws.
+static void uv_texel_check(const void* verts, u32 stride, bool packed, const u16* indices, u32 count,
+                           float tc_scale) {
+    static int log_left = -1;
+    if (log_left < 0) log_left = cfg_int("S3D_DBG_UV_LOG", 8);
+    for (int u = 0; u < GX_PICA_TEX_UNITS; u++) {
+        if (!s_tc_used[u] || s_tc_kind[u] != TC_AFF || !s_unit_wh[u][0]) continue;
+        float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
+        for (u32 i = 0; i < count; i++) {
+            const u8* vp = (const u8*)verts + (u32)indices[i] * stride;
+            float st[2];
+            if (packed) {
+                const GxPackedVertex* pv = (const GxPackedVertex*)vp;
+                st[0] = pv->tc[u][0] * tc_scale;
+                st[1] = pv->tc[u][1] * tc_scale;
+            } else {
+                const GxOutVertex* ov = (const GxOutVertex*)vp;
+                st[0] = ov->tc[u][0];
+                st[1] = ov->tc[u][1];
+            }
+            for (int c = 0; c < 2; c++) {
+                if (st[c] < lo[c]) lo[c] = st[c];
+                if (st[c] > hi[c]) hi[c] = st[c];
+            }
+        }
+        if (lo[0] > hi[0]) continue;
+        float tlo[2], thi[2], worst = 0.0f, span = 0.0f;
+        for (int r = 0; r < 2; r++) {
+            const float* row = s_unit_uvrow[u][r];
+            tlo[r] = 1e30f;
+            thi[r] = -1e30f;
+            for (int k = 0; k < 4; k++) {
+                float x = (k & 1) ? hi[0] : lo[0], y = (k & 2) ? hi[1] : lo[1];
+                float t = (row[0] * x + row[1] * y + row[2] + row[3]) * s_unit_wh[u][r];
+                if (t < tlo[r]) tlo[r] = t;
+                if (t > thi[r]) thi[r] = t;
+            }
+            float m = fabsf(tlo[r]) > fabsf(thi[r]) ? fabsf(tlo[r]) : fabsf(thi[r]);
+            if (m > worst) worst = m;
+            if (thi[r] - tlo[r] > span) span = thi[r] - tlo[r];
+        }
+        if (worst < 32768.0f) continue;
+        PROF_COUNT("gx.uv_over_draws", 1);
+        if (span < 32768.0f - 2.0f * (s_unit_wh[u][0] > s_unit_wh[u][1] ? s_unit_wh[u][0] : s_unit_wh[u][1]))
+            PROF_COUNT("gx.uv_over_fixable", 1);
+        if (log_left > 0) {
+            log_left--;
+            LOG_WARN("gx", "texels past 32768: unit %d %ux%u, s %.0f..%.0f t %.0f..%.0f texels, %lu indices", u,
+                     s_unit_wh[u][0], s_unit_wh[u][1], tlo[0], thi[0], tlo[1], thi[1], (unsigned long)count);
+        }
+    }
+}
+
+static int s_dbg_uv;
+
 void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u16* indices, u32 index_count,
                            ptrdiff_t gpu_delta) {
     DRAWC_BEGIN();
@@ -2498,6 +2580,8 @@ void gx_render_draw_cached(const void* owner, const GxOutVertex* verts, const u1
     DRAWC_STEP(dc_t2);
     use_layout(LAYOUT_STD, 1.0f, 1.0f);
     DRAWC_STEP(dc_t2b);
+    CFG_LIVE(s_dbg_uv, cfg_int("S3D_DBG_UV", 0));
+    if (s_dbg_uv) uv_texel_check(verts, sizeof(GxOutVertex), false, indices, index_count, 1.0f);
     const void* v = verts;
     bool tess = water_tessellate(false, owner, &v, &indices, &index_count, 1.0f, 1.0f);
     if (tess) gpu_delta = 0;  // The tessellation's own buffers
@@ -2564,6 +2648,8 @@ void gx_render_draw_cached_packed(const void* owner, const GxPackedVertex* verts
     DRAWC_STEP(dc_t2);
     use_layout(LAYOUT_PACKED, pos_scale, tc_scale);
     DRAWC_STEP(dc_t2b);
+    CFG_LIVE(s_dbg_uv, cfg_int("S3D_DBG_UV", 0));
+    if (s_dbg_uv) uv_texel_check(verts, sizeof(GxPackedVertex), true, indices, index_count, tc_scale);
     const void* v = verts;
     bool tess = water_tessellate(true, owner, &v, &indices, &index_count, pos_scale, tc_scale);
     if (tess) gpu_delta = 0;  // The tessellation's own buffers
@@ -3706,6 +3792,8 @@ static bool upload_unit_texmtx(int s, int coord, float amp, bool pv, bool mirror
     }
     // The q row uploaded to the shader is rows[2] regardless (the divide is
     // unchanged); only the u-vector's rows[1] term differs under mirror_v.
+    memcpy(s_unit_uvrow[s][0], u, sizeof(u));
+    memcpy(s_unit_uvrow[s][1], v, sizeof(v));
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 0, u[0], u[1], u[2], u[3]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 1, v[0], v[1], v[2], v[3]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, base + 2, rows[2][0], rows[2][1], rows[2][2], rows[2][3]);
@@ -4030,6 +4118,9 @@ static void bind_textures(void) {
     }
 }
 
+// Vectors per light group in default.v.pica's lightdata
+#define LIGHT_GROUP_VECS 18
+
 static void set_unif_color(int loc, GXColor c) {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, loc, c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
 }
@@ -4086,39 +4177,57 @@ static void upload_lighting(void) {
         else PROF_COUNT("gx.vlight_why_undecided", 1);
     }
     u8 amask = ac->enable ? ac->light_mask : 0;
-    // The stereo close-up clamp shares one float uniform with the lights
-    // (default.v.pica: lightpos[7], STEREO_PLAN.md), so an 8th game light has
-    // no shader slot: dropped, counted and logged once.
-    if ((cmask | amask) & 0x80) {
-        static bool logged;
-        PROF_COUNT("gx.light8_dropped", 1);
-        if (!logged) {
-            logged = true;
-            LOG_WARN("gx", "8th game light used (mask %02X/%02X): light 7 dropped (stereo clamp slot)",
-                     cmask, amask);
-        }
-    }
-    for (int i = 0; i < GX_NUM_LIGHTS - 1; i++) {
+    // The lights go to the shader four to a group (default.v.pica lightgroup:
+    // one quantity of four lights in each register, lightdata[36]). All 8 GX
+    // lights fit: the old layout (one light per register) had room for 7
+    float ld[2 * LIGHT_GROUP_VECS][4];
+    int nl = 0;
+    // S3D_VLIGHT_MAX (live, debug): evaluate only GX lights 0..N-1 (7 = the
+    // old layout, which dropped light 7)
+    static int vlight_max;
+    CFG_LIVE(vlight_max, cfg_int("S3D_VLIGHT_MAX", GX_NUM_LIGHTS));
+    if ((cmask | amask) & 0x80) PROF_COUNT("gx.light8_used", 1);
+    for (int i = 0; i < GX_NUM_LIGHTS && i < vlight_max; i++) {
         bool in_c = (cmask & (1 << i)) != 0, in_a = (amask & (1 << i)) != 0;
-        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_lighten + i, in_c || in_a);
         if (!in_c && !in_a) continue;
-        s_light_count++;
+        int lane = nl & 3;
+        float(*g)[4] = &ld[(nl >> 2) * LIGHT_GROUP_VECS];
+        nl++;
 
         const GxChannel* ch = in_c ? cc : ac;
         const GxLight* l = &g_gx.lights[i];
-        float spec = ch->attn_fn == GX_AF_SPEC, clamp = ch->diff_fn != GX_DF_NONE;
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lightpos + i, l->pos[0], l->pos[1], l->pos[2], in_c);
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lightdir + i, l->dir[0], l->dir[1], l->dir[2], in_a);
-        set_unif_color(s_loc_lightcol + i, l->color);
-        if (ch->attn_fn == GX_AF_NONE) {
+        bool none = ch->attn_fn == GX_AF_NONE;
+        for (int c = 0; c < 3; c++) {
+            g[0 + c][lane] = l->pos[c];
+            g[3 + c][lane] = l->dir[c];
             // No attenuation: a = k = (1, 0, 0) makes the factor exactly 1
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lighta + i, 1.0f, 0.0f, 0.0f, 0.0f);
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lightk + i, 1.0f, 0.0f, 0.0f, clamp);
-        } else {
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lighta + i, l->a[0], l->a[1], l->a[2], spec);
-            C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lightk + i, l->k[0], l->k[1], l->k[2], clamp);
+            g[6 + c][lane] = none ? (c == 0) : l->a[c];
+            g[9 + c][lane] = none ? (c == 0) : l->k[c];
         }
+        g[12][lane] = !none && ch->attn_fn == GX_AF_SPEC;
+        g[13][lane] = ch->diff_fn != GX_DF_NONE;
+        float* col = g[14 + lane];
+        col[0] = in_c ? l->color.r / 255.0f : 0.0f;
+        col[1] = in_c ? l->color.g / 255.0f : 0.0f;
+        col[2] = in_c ? l->color.b / 255.0f : 0.0f;
+        col[3] = in_a ? l->color.a / 255.0f : 0.0f;
     }
+    s_light_count = nl;
+    int groups = (nl + 3) >> 2;
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_lightgrp + 0, groups > 0);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_loc_lightgrp + 1, groups > 1);
+    // A component without a light: color 0, and factors that stay finite (a
+    // light far behind the camera, attenuation 1)
+    for (int k = nl; k < groups * 4; k++) {
+        int lane = k & 3;
+        float(*g)[4] = &ld[(k >> 2) * LIGHT_GROUP_VECS];
+        for (int v = 0; v < 14; v++) g[v][lane] = 0.0f;
+        g[2][lane] = 10000.0f;
+        g[6][lane] = g[9][lane] = 1.0f;
+        for (int c = 0; c < 4; c++) g[14 + lane][c] = 0.0f;
+    }
+    for (int v = 0; v < groups * LIGHT_GROUP_VECS; v++)
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_loc_lightdata + v, ld[v][0], ld[v][1], ld[v][2], ld[v][3]);
 }
 
 // A texture bind_decoded handles (not a screen copy or a movie plane)

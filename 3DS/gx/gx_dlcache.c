@@ -1315,6 +1315,28 @@ static bool vram_evict_cold(u32 frame) {
     return s_vram_entries < before;
 }
 
+// Textures in VRAM go first (gx_tex.c, S3D_TEX_VRAM_FIRST): drop up to 8 of
+// the least recently drawn list copies, towards 'bytes' of VRAM. The memory
+// comes back once the GPU is done with them (gx_gpu_free_vram), so the
+// texture tries again on a later frame. Returns the bytes released.
+u32 gx_dlcache_vram_yield(u32 bytes) {
+    u32 freed = 0;
+    for (int n = 0; n < 8 && freed < bytes; n++) {
+        DlEntry* pick = NULL;
+        for (int i = 0; i < DLCACHE_SLOTS; i++) {
+            DlEntry* e = &s_entries[i];
+            if (e->vram && (!pick || (s32)(e->last_used - pick->last_used) < 0)) pick = e;
+        }
+        if (!pick) break;
+        freed += (pick->mem_bytes + 15) & ~15u;
+        vram_drop(pick);
+        pick->vram_heat = 0;
+        s_vram_evicted++;
+        PROF_COUNT("dl.vram_yielded", 1);
+    }
+    return freed;
+}
+
 // Render frame begin (gx_render_frame_begin), inside the C3D frame and before
 // its first draw: queue this frame's copies
 void gx_dlcache_vram_stats(u32* lists, u32* kb, u32* idx_vram, u32* idx_all, u32* no_room) {

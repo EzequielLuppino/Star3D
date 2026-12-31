@@ -47,6 +47,15 @@ typedef struct {
     C3D_Tex tex;
     u32 lvl_hash[8];  // S3D_DBG_TEXCHECK: hash of each mip level after conversion
     bool hashed;
+    // VRAM copy (S3D_TEX_VRAM, see tex_vram_frame): tex.data points at it once
+    // the copy is done; lin keeps the linear-memory address
+    void* vram;
+    void* lin;
+    u32 vram_bytes;
+    u32 vram_frame;  // gx_render_frame_number of the copy
+    u32 vram_seen;   // Last frame the heat counted
+    u16 vram_heat;
+    bool vram_ready, vram_queued;
 } TexCacheEntry;
 
 static int s_use_pica = -1, s_zero_copy = -1;
@@ -450,8 +459,11 @@ static u32 fingerprint(const u8* data, u32 size) { return fingerprint_n(data, si
 
 static u32 header_hash(const PicaTexHeader* ph) { return fingerprint_n((const u8*)ph, sizeof(*ph), 8); }
 
+static void tex_vram_drop(TexCacheEntry* e);
+
 static void evict(TexCacheEntry* e) {
     if (!e->used) return;
+    tex_vram_drop(e);
     // Freed once the GPU is done with the last frame that sampled it
     if (!e->zero_copy) gx_gpu_free_tex(&e->tex, e->gpu_frame);
     s_cache_bytes -= e->bytes;
@@ -679,9 +691,12 @@ static bool entry_changed(const TexCacheEntry* e, const GxTexObjData* obj) {
     return changed;
 }
 
+static void tex_vram_use(TexCacheEntry* e, u32 frame);
+
 static C3D_Tex* entry_result(TexCacheEntry* e, GxTexInfo* info) {
     e->last_used_frame = s_frame;
     e->gpu_frame = gx_render_frame_number();
+    tex_vram_use(e, e->gpu_frame);
     if (info) {
         info->uscale = e->uscale;
         info->vscale = e->vscale;
@@ -874,6 +889,214 @@ int port_blend_textures(const void* src1, const void* src2, u32 w, u32 h, u32 fm
     }
     PROF_COUNT("gx.tex_cpu_blends", 1);
     return 1;
+}
+
+// --- Textures in VRAM (S3D_TEX_VRAM) -------------------------------------------
+// The GPU reads texels faster from VRAM than from FCRAM. The CitroGX book
+// (github.com/EstebanPdN/CitroGX, chapter 19 "The texture cache") measured it
+// on a New 3DS: 1 KB of texels from main memory costs as much as 232 pixels,
+// and with 95 of 103 large textures in VRAM one Twilight Princess frame went
+// from 1.99 MB to 0.36 MB of texels from main memory. Same mechanism as the
+// cached display lists in VRAM (gx_dlcache.c, S3D_DL_VRAM): a texture bound
+// in TEX_VRAM_HEAT frames is queued; at the next render frame begin the GX
+// transfer engine copies its whole mip chain into VRAM; the GPU samples the
+// copy from the first frame after the copy's frame is done (the fence), so a
+// draw never sees a copy in flight. Only build-time converted textures
+// (PicaTexHeader, never written after conversion); the CPU keeps reading the
+// linear copy (lin). VRAM stays free for the render targets made on first use
+// (gx_vram_pending_targets) plus S3D_TEX_VRAM_RESERVE_KB, and the copies stay
+// under S3D_TEX_VRAM_KB; cold copies make room for hot ones. Textures go
+// before the display lists in the frame's transfer budget (the book: textures
+// gain more from VRAM than vertices). S3D_TEX_VRAM is live: 0 drops every copy.
+#define TEX_VRAM_HEAT        4
+#define TEX_VRAM_QUEUE       64
+#define TEX_VRAM_COPIES      8            // GX transfers per frame (shared budget, gx_copy_queue_take)
+#define TEX_VRAM_BYTES_FRAME (256 * 1024)  // ~0.3-0.4 ms of transfer at 600-900 MB/s
+#define TEX_VRAM_MIN         1024
+#define TEX_VRAM_MAX         (256 * 1024)  // One transfer line (GX_BUFFER_DIM width: 16 bits of 16 bytes)
+#define TEX_VRAM_COLD        60            // Frames unused before a copy may make room
+
+static int s_tv_on = -1;
+static u32 s_tv_cap, s_tv_reserve;
+static TexCacheEntry* s_tvq[TEX_VRAM_QUEUE];
+static u32 s_tvq_n;
+static u32 s_tv_bytes, s_tv_entries, s_tv_evict_frame, s_tv_yield_frame;
+static u32 s_tv_copied, s_tv_evicted, s_tv_no_room, s_tv_no_block, s_tv_waits, s_tv_log_frames;
+static u32 s_tv_bound_vram, s_tv_bound_all;  // Bytes of textures bound per frame (VRAM / all), for the log
+
+static u32 entry_bytes(const TexCacheEntry* e) {
+    u32 total = 0;
+    for (int l = 0; l <= e->tex.maxLevel && l < 8; l++) total += level_bytes(&e->tex, l);
+    return (total + 15) & ~15u;
+}
+
+static void tex_vram_drop(TexCacheEntry* e) {
+    e->vram_queued = false;
+    if (!e->vram) return;
+    if (e->vram_ready) {
+        e->tex.data = e->lin;
+        gx_c3d_tex_invalidate();
+    }
+    // The fence is the later of the last draw and the copy (it may still be queued)
+    gx_gpu_free_vram(e->vram, (s32)(e->vram_frame - e->gpu_frame) > 0 ? e->vram_frame : e->gpu_frame);
+    s_tv_bytes -= e->vram_bytes;
+    s_tv_entries--;
+    e->vram = NULL;
+    e->vram_ready = false;
+}
+
+// Per bind: switch to the copy once it is done, else count the heat
+static void tex_vram_use(TexCacheEntry* e, u32 frame) {
+    if (s_tv_on <= 0 || !e->pica) return;
+    if (e->vram_seen != frame) {
+        e->vram_seen = frame;
+        u32 b = entry_bytes(e);
+        s_tv_bound_all += b;
+        if (e->vram_ready) s_tv_bound_vram += b;
+    }
+    if (e->vram) {
+        if (!e->vram_ready && gx_gpu_frame_done(e->vram_frame)) {
+            e->vram_ready = true;
+            e->tex.data = e->vram;
+            gx_c3d_tex_invalidate();
+        }
+        return;
+    }
+    if (e->vram_queued || e->vram_heat == 0xFFFF) return;
+    if (++e->vram_heat >= TEX_VRAM_HEAT && s_tvq_n < TEX_VRAM_QUEUE) {
+        u32 b = entry_bytes(e);
+        if (b < TEX_VRAM_MIN || b > TEX_VRAM_MAX || (osConvertVirtToPhys(e->tex.data) & 0x7F)) {
+            e->vram_heat = 0xFFFF;  // Never
+            return;
+        }
+        e->vram_queued = true;
+        s_tvq[s_tvq_n++] = e;
+    }
+}
+
+static bool tex_vram_room(u32 size) {
+    if (s_tv_bytes + size > s_tv_cap) return false;
+    u32 keep = s_tv_reserve + gx_vram_pending_targets();
+    u32 free = vramSpaceFree();
+    return free >= keep && free - keep >= size;
+}
+
+// Drop copies unused for TEX_VRAM_COLD frames (at most once a second)
+static bool tex_vram_evict_cold(u32 frame) {
+    if (frame - s_tv_evict_frame < 60) return false;
+    s_tv_evict_frame = frame;
+    u32 before = s_tv_entries;
+    for (int i = 0; i < TEX_CACHE_SIZE; i++) {
+        TexCacheEntry* e = &s_cache[i];
+        if (e->used && e->vram && frame - e->gpu_frame > TEX_VRAM_COLD) {
+            tex_vram_drop(e);
+            e->vram_heat = 0;
+            s_tv_evicted++;
+        }
+    }
+    return s_tv_entries < before;
+}
+
+static void tex_vram_drop_all(void) {
+    for (int i = 0; i < TEX_CACHE_SIZE; i++) {
+        tex_vram_drop(&s_cache[i]);
+        s_cache[i].vram_heat = 0;
+    }
+    s_tvq_n = 0;
+}
+
+// Render frame begin, after gx_copy_frame_begin (the transfer budget) and
+// before the display lists take their share
+void gx_tex_vram_frame(void) {
+    static int on = -1, cap_kb = -1, reserve_kb = -1;
+    CFG_LIVE(on, cfg_int("S3D_TEX_VRAM", 1));
+    CFG_LIVE(cap_kb, cfg_int("S3D_TEX_VRAM_KB", 1024));
+    CFG_LIVE(reserve_kb, cfg_int("S3D_TEX_VRAM_RESERVE_KB", 384));
+    // S3D_TEX_VRAM_FIRST (live, default 1): a texture without room takes VRAM
+    // from the cached display lists' copies (0: first come, first served)
+    static int first = -1;
+    CFG_LIVE(first, cfg_int("S3D_TEX_VRAM_FIRST", 1));
+    s_tv_cap = (u32)(cap_kb < 0 ? 0 : cap_kb) * 1024;
+    s_tv_reserve = (u32)(reserve_kb < 0 ? 0 : reserve_kb) * 1024;
+    if (on != s_tv_on) {
+        if (on <= 0 && s_tv_on > 0) tex_vram_drop_all();
+        s_tv_on = on;
+        LOG_INFO("texvram", "textures in VRAM %s (up to %d KB, reserve %d KB)", on > 0 ? "on" : "off", cap_kb,
+                 reserve_kb);
+    }
+    u32 frame = gx_render_frame_number();
+    if (s_tv_on > 0) {
+        u32 copies = 0, bytes = 0, i = 0;
+        while (i < s_tvq_n && copies < TEX_VRAM_COPIES && bytes < TEX_VRAM_BYTES_FRAME) {
+            TexCacheEntry* e = s_tvq[i];
+            if (!e->vram_queued || !e->used || e->vram || !e->pica) {
+                e->vram_queued = false;
+                i++;
+                continue;
+            }
+            u32 size = entry_bytes(e);
+            if (!tex_vram_room(size) && !(tex_vram_evict_cold(frame) && tex_vram_room(size))) {
+                // Display list copies make way (their VRAM returns once the GPU
+                // is done with them): keep the texture queued for a later frame
+                if (first && s_tv_bytes + size <= s_tv_cap) {
+                    // One release per 3 frames: the last one may not be back yet
+                    if (frame - s_tv_yield_frame < 3) break;
+                    if (gx_dlcache_vram_yield(size) > 0) {
+                        s_tv_yield_frame = frame;
+                        s_tv_waits++;
+                        break;
+                    }
+                }
+                s_tv_no_room++;
+                e->vram_queued = false;
+                e->vram_heat = 0;  // Try again after it cools down
+                i++;
+                continue;
+            }
+            if (!gx_copy_queue_take(1)) break;  // Next frame
+            void* dst = vramAlloc(size);
+            if (!dst) {
+                s_tv_no_block++;  // Fragmented
+                e->vram_queued = false;
+                e->vram_heat = 0;
+                i++;
+                continue;
+            }
+            // The data was flushed at conversion and is never written again
+            GX_TextureCopy((u32*)e->tex.data, GX_BUFFER_DIM(size >> 4, 0), (u32*)dst, GX_BUFFER_DIM(size >> 4, 0), size,
+                           GX_TRANSFER_RAW_COPY(1));
+            e->lin = e->tex.data;
+            e->vram = dst;
+            e->vram_bytes = size;
+            e->vram_frame = frame;
+            e->vram_ready = false;
+            e->vram_queued = false;
+            s_tv_bytes += size;
+            s_tv_entries++;
+            s_tv_copied++;
+            copies++;
+            bytes += size;
+            i++;
+        }
+        memmove(s_tvq, s_tvq + i, (s_tvq_n - i) * sizeof(s_tvq[0]));
+        s_tvq_n -= i;
+        PROF_COUNT("tex.vram_copies", copies);
+    }
+    PROF_COUNT("tex.vram_kb", s_tv_bytes >> 10);
+    PROF_COUNT("tex.bound_kb", s_tv_bound_all >> 10);
+    PROF_COUNT("tex.bound_vram_kb", s_tv_bound_vram >> 10);
+    if (++s_tv_log_frames >= 600) {
+        if (s_tv_on > 0)
+            LOG_INFO("texvram", "%lu textures %lu KB in VRAM, %lu of %lu KB bound in the last frame from VRAM | "
+                     "copied %lu, evicted %lu, no room %lu, no block %lu, took from lists %lu | VRAM free %lu KB",
+                     (unsigned long)s_tv_entries, (unsigned long)(s_tv_bytes >> 10),
+                     (unsigned long)(s_tv_bound_vram >> 10), (unsigned long)(s_tv_bound_all >> 10),
+                     (unsigned long)s_tv_copied, (unsigned long)s_tv_evicted, (unsigned long)s_tv_no_room,
+                     (unsigned long)s_tv_no_block, (unsigned long)s_tv_waits, (unsigned long)(vramSpaceFree() >> 10));
+        s_tv_log_frames = 0;
+        s_tv_copied = s_tv_evicted = s_tv_no_room = s_tv_no_block = s_tv_waits = 0;
+    }
+    s_tv_bound_all = s_tv_bound_vram = 0;
 }
 
 void gx_tex_init(void) {

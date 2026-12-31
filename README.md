@@ -325,7 +325,8 @@ camera out of a comparison:
 - `verbose 1` / `verbose 0` — full log for this run only
 
 A frozen scene runs less game code, so check the final frame rate with
-`freeze 0`. Example: `spot load hub`, then `bench 90 3 S3D_DL_VRAM 1 0`.
+`freeze 0`. Example: `spot load hub`, then `bench 90 3 S3D_DL_VRAM 1 0`
+(textures in VRAM: `bench 90 4 S3D_TEX_VRAM 0 1`).
 
 Console gotchas (both cost debugging time):
 
@@ -551,6 +552,10 @@ Arwing banner in the `.cia`. The whole workflow — tagging, when to bump
   [citro3d](https://github.com/devkitPro/citro3d).
 - [makerom / Project_CTR](https://github.com/3DSGuy/Project_CTR): CIA packaging.
 - [zlib](https://zlib.net/) and [Pillow](https://python-pillow.org/).
+- [CitroGX](https://github.com/EstebanPdN/CitroGX) by EstebanPdN (MIT): its
+  developer manual gave the four-lights-per-register vertex lighting, the
+  textures in VRAM and two PICA rules the port now checks
+  (`3DS/CITROGX_NOTES.md`). No code was copied.
 - [Azahar](https://azahar-emu.org/): the 3DS emulator used for testing.
 
 This is a fan project. It is not affiliated with or endorsed by Nintendo or

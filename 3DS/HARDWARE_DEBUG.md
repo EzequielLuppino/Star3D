@@ -364,6 +364,14 @@ and a step.
   three after the touch UI (citro2d left a system-font glyph sheet bound).
 - **Caches**: Azahar doesn't model them, so missing `GSPGPU_FlushDataCache`
   calls only show on hardware.
+- **Reported by CitroGX, not seen here yet** (CITROGX_NOTES.md section 4,
+  from the book's console tests): (1) a combiner stage after stage 0 that
+  reads three different inputs from the vertex color and the textures reads
+  only two, and gets the previous stage's result for the third. gx_tev.c
+  splits such stages (`S3D_TEV_RAS3`) and warns `three raster inputs after
+  stage 0`. (2) Texture coordinates past texel 32,768 of a level stop
+  changing: streaks near the camera. `S3D_DBG_UV=1` reports such draws
+  (`texels past 32768`).
 - **LLE audio with the placeholder firmware** freezes Azahar at frame 2 (fake
   repro of bug 12). Azahar's qt-config.ini is left on `audio_emulation=1`
   (LLE) and `%APPDATA%/Azahar/sdmc/3ds/dspfirm.cdc` is a 4 KB zero file;

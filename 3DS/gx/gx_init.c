@@ -1312,6 +1312,39 @@ static void hwtest_bool(shaderProgram_s* prog, const char* name, bool on) {
     if (loc >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, loc, on);
 }
 
+// The lit shader's lights (default.v.pica lightdata: four lights to a group,
+// one quantity of the four in each vector; lightgrp: the group has a light).
+// Light l sits at (dx * l, y, 1), points down -z, has distance attenuation
+// (1, k1, k2), diffuse clamp, color (1, g, b, 1); unused components get
+// color 0
+static void hwtest_lights(shaderProgram_s* prog, int lights, float dx, float y, float k1, float k2, float g,
+                          float b) {
+    s8 loc = shaderInstanceGetUniformLocation(prog->vertexShader, "lightdata");
+    s8 grp = shaderInstanceGetUniformLocation(prog->vertexShader, "lightgrp");
+    if (loc < 0 || grp < 0) return;
+    for (int gi = 0; gi < 2; gi++) {
+        float v[18][4];
+        memset(v, 0, sizeof(v));
+        for (int lane = 0; lane < 4; lane++) {
+            int l = gi * 4 + lane;
+            bool on = l < lights;
+            v[0][lane] = dx * l;
+            v[1][lane] = y;
+            v[2][lane] = 1.0f;
+            v[5][lane] = -1.0f;
+            v[6][lane] = 1.0f;
+            v[9][lane] = 1.0f;
+            v[10][lane] = k1;
+            v[11][lane] = k2;
+            v[13][lane] = 1.0f;
+            float col[4] = { 1.0f, g, b, 1.0f };
+            for (int c = 0; c < 4; c++) v[14 + lane][c] = on ? col[c] : 0.0f;
+        }
+        for (int r = 0; r < 18; r++) C3D_FVUnifSet(GPU_VERTEX_SHADER, loc + gi * 18 + r, v[r][0], v[r][1], v[r][2], v[r][3]);
+        C3D_BoolUnifSet(GPU_VERTEX_SHADER, grp + gi, lights > gi * 4);
+    }
+}
+
 // Leaner vertex shader bools: every texture slot on the affine path or not
 // (gx_render.c upload_unit_texmtx; unused slots are marked in texsrc instead)
 static void hwtest_lean(shaderProgram_s* prog, bool aff) {
@@ -1500,20 +1533,12 @@ void gx_vbench(void) {
             float ps = packed ? 1.0f / 16384.0f : 1.0f;
             hwtest_unif(prog, "posscale", 0, ps, 1.0f / 16384.0f, packed ? 1.0f / 16384.0f : 1.0f, 0.0f);
             hwtest_unif(prog, "texwarp", 0, 0.1f, 0.1f, 0.25f, 0.5f);
-            for (int l = 0; l < 8; l++) {
-                hwtest_unif(prog, "lightpos", l, 0.3f * l, 0.5f, 1.0f, 1.0f);
-                hwtest_unif(prog, "lightdir", l, 0.0f, 0.0f, -1.0f, 1.0f);
-                hwtest_unif(prog, "lightcol", l, 1.0f, 0.9f, 0.8f, 1.0f);
-                hwtest_unif(prog, "lighta", l, 1.0f, 0.0f, 0.0f, 0.0f);
-                hwtest_unif(prog, "lightk", l, 1.0f, 0.1f, 0.01f, 1.0f);
-            }
+            hwtest_lights(prog, lights, 0.3f, 0.5f, 0.1f, 0.01f, 0.9f, 0.8f);
             hwtest_unif(prog, "matreg", 0, 1.0f, 1.0f, 1.0f, 1.0f);
             hwtest_unif(prog, "ambreg", 0, 0.2f, 0.2f, 0.2f, 1.0f);
             hwtest_unif(prog, "chansel", 0, 1.0f, 1.0f, 0.0f, 0.0f);
             hwtest_unif(prog, "litsel", 0, 1.0f, 1.0f, 0.0f, 0.0f);
             hwtest_bool(prog, "lighting", lights > 0);
-            s8 len = shaderInstanceGetUniformLocation(prog->vertexShader, "lighten");
-            for (int l = 0; l < 8 && len >= 0; l++) C3D_BoolUnifSet(GPU_VERTEX_SHADER, len + l, l < lights);
             hwtest_bool(prog, "warpon", warp);
             hwtest_bool(prog, "fraglit", (tc->flags & VBX_FRAG) != 0);
             hwtest_bool(prog, "nrmout", false);
@@ -1848,20 +1873,10 @@ void gx_hwtest(void) {
             hwtest_unif(prog, "texsrc", u, 1.0f, 0.0f, 0.0f, 0.0f);
         }
         hwtest_unif(prog, "posscale", 0, 1.0f, 1.0f / 16384.0f, 1.0f, 0.0f);
-        for (int l = 0; l < 8; l++) {
-            hwtest_unif(prog, "lightpos", l, 0.0f, 0.0f, 1.0f, 1.0f);
-            hwtest_unif(prog, "lightdir", l, 0.0f, 0.0f, -1.0f, 1.0f);
-            hwtest_unif(prog, "lightcol", l, 1.0f, 1.0f, 1.0f, 1.0f);
-            hwtest_unif(prog, "lighta", l, 1.0f, 0.0f, 0.0f, 0.0f);
-            hwtest_unif(prog, "lightk", l, 1.0f, 0.0f, 0.0f, 1.0f);
-        }
+        hwtest_lights(prog, steps[s].lighting ? 1 : 0, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         hwtest_unif(prog, "matreg", 0, 1.0f, 1.0f, 1.0f, 1.0f);
         hwtest_unif(prog, "ambreg", 0, 0.2f, 0.2f, 0.2f, 1.0f);
         hwtest_bool(prog, "lighting", steps[s].lighting);
-        for (int l = 0; l < 8; l++) {
-            s8 loc = shaderInstanceGetUniformLocation(prog->vertexShader, "lighten");
-            if (loc >= 0) C3D_BoolUnifSet(GPU_VERTEX_SHADER, loc + l, steps[s].lighting && l == 0);
-        }
         hwtest_bool(prog, "warpon", false);
         hwtest_bool(prog, "fraglit", steps[s].fraglit);
         hwtest_lean(prog, false);  // Every slot on the general path, as before the lean shaders

@@ -1852,6 +1852,7 @@ typedef struct {
     u8 dyn_mask;  // PICA stages whose constant color reads register/konst values
     u8 konst_src[GX_PICA_TEV_STAGES][4];
     u8 fallback;  // TEV_FB_* bits: how the compile fell short
+    u8 ras3;      // PICA stages (after the split) that read three raster inputs (split_ras3)
 } TevProgInfo;
 
 // Compile shortfalls, shown by the S3D_TEV_TINT_FALLBACK debug tint
@@ -1920,6 +1921,78 @@ static void patch_konst(C3D_TexEnv* env, const TevProgInfo* info) {
     }
 }
 
+// PICA rule from the CitroGX book (github.com/EstebanPdN/CitroGX, chapter 36
+// "Brown soil", measured on hardware with 9,728 test squares): a combiner
+// stage after stage 0 whose function reads three different inputs from the
+// vertex colour and the textures reads only two of them, and gets the
+// previous stage's result in place of the third. Stage 0 has no such limit.
+// Azahar does not model it, so the console shows a different colour.
+// S3D_TEV_RAS3 (boot, default 1): split such a stage. A new stage in front of
+// it moves its third input into the previous result (REPLACE with the same
+// operand), and the stage reads it from there: two raster inputs plus
+// GPU_PREVIOUS. The other channel of the new stage passes the previous
+// result through. Costs one PICA stage; skipped (counted as tev.ras3_unfixed)
+// when the program has no free stage, or when a buffer latch at stage 3 would
+// have to move to stage 4. 0 = count only.
+static int func_args(GPU_COMBINEFUNC f) {
+    switch (f) {
+        case GPU_REPLACE: return 1;
+        case GPU_INTERPOLATE:
+        case GPU_MULTIPLY_ADD:
+        case GPU_ADD_MULTIPLY: return 3;
+        default: return 2;
+    }
+}
+
+static bool src_is_raster(GPU_TEVSRC s) { return s <= GPU_TEXTURE3; }
+
+static bool stage_ras3(const PicaStage* ps, int ch) {
+    if (func_args(ps->func[ch]) < 3) return false;
+    GPU_TEVSRC a = ps->src[ch][0], b = ps->src[ch][1], d = ps->src[ch][2];
+    return src_is_raster(a) && src_is_raster(b) && src_is_raster(d) && a != b && a != d && b != d;
+}
+
+static u8 split_ras3(Compiler* c) {
+    static int fix = -1;
+    if (fix < 0) fix = cfg_bool("S3D_TEV_RAS3", true) ? 1 : 0;
+    u8 left = 0;
+    for (int i = 1; i < c->nout; i++) {
+        bool h[2] = { stage_ras3(&c->out[i], CH_COLOR), stage_ras3(&c->out[i], CH_ALPHA) };
+        if (!h[0] && !h[1]) continue;
+        PROF_COUNT("tev.ras3_stages", 1);
+        bool latch3 = i <= 3 && ((c->buf_mask[CH_COLOR] | c->buf_mask[CH_ALPHA]) & 0x8);
+        if (!fix || c->nout >= GX_PICA_TEV_STAGES || latch3) {
+            if (fix) PROF_COUNT("tev.ras3_unfixed", 1);
+            left |= (u8)(1 << i);
+            continue;
+        }
+        memmove(&c->out[i + 1], &c->out[i], (size_t)(c->nout - i) * sizeof(PicaStage));
+        c->nout++;
+        // Latches from stage i on move with their stages
+        for (int ch = 0; ch < 2; ch++) {
+            u8 m = c->buf_mask[ch], low = (u8)(m & ((1 << i) - 1));
+            c->buf_mask[ch] = (u8)((low | ((m & ~((1 << i) - 1)) << 1)) & 0xF);
+        }
+        PicaStage* x = &c->out[i];
+        PicaStage* st = &c->out[i + 1];
+        memset(x, 0, sizeof(*x));
+        for (int ch = 0; ch < 2; ch++) {
+            x->func[ch] = GPU_REPLACE;
+            x->src[ch][0] = x->src[ch][1] = x->src[ch][2] = GPU_PREVIOUS;
+            x->scale[ch] = GPU_TEVSCALE_1;
+            if (!h[ch]) continue;
+            x->src[ch][0] = st->src[ch][2];
+            x->op[ch][0] = st->op[ch][2];
+            st->src[ch][2] = GPU_PREVIOUS;
+            st->op[ch][2] = 0;  // GPU_TEVOP_RGB_SRC_COLOR / GPU_TEVOP_A_SRC_ALPHA
+        }
+        x->konst[0] = x->konst[1] = x->konst[2] = x->konst[3] = 0xFF;
+        PROF_COUNT("tev.ras3_split", 1);
+        i++;  // The moved stage now reads two raster inputs
+    }
+    return left;
+}
+
 static void compile_program(const GxUnitMap* map, C3D_TexEnv* env, TevProgInfo* info) {
     Compiler* c = &s_compiler;
     info->fallback = 0;
@@ -1933,6 +2006,22 @@ static void compile_program(const GxUnitMap* map, C3D_TexEnv* env, TevProgInfo* 
             LOG_ONCE(LOG_LEVEL_WARN, "tev", "TEV program needs more than %d PICA stages (truncated)",
                      GX_PICA_TEV_STAGES);
             PROF_COUNT("tev.truncated", 1);
+        }
+    }
+    u8 found_before = 0;
+    for (int i = 1; i < c->nout; i++)
+        if (stage_ras3(&c->out[i], CH_COLOR) || stage_ras3(&c->out[i], CH_ALPHA)) found_before |= (u8)(1 << i);
+    info->ras3 = split_ras3(c);
+    if (found_before) {
+        PROF_COUNT("tev.ras3_programs", 1);
+        static int log_left = -1;
+        if (log_left < 0) log_left = cfg_int("S3D_TEV_RAS3_LOG", 8);
+        if (log_left > 0) {
+            log_left--;
+            char buf[1024];
+            gx_tev_describe(buf, sizeof(buf));
+            LOG_WARN("tev", "three raster inputs after stage 0 (PICA stages %02x, left %02x, now %d stages): %s",
+                     found_before, info->ras3, c->nout, buf);
         }
     }
 
