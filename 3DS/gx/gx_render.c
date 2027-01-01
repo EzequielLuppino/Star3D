@@ -96,7 +96,8 @@ static u32 s_frame_number;
 static bool s_dumping;
 static bool s_cap_dump;            // s_dumping comes from the render capture (no hold)
 static C3D_Tex s_white_tex;
-static bool s_tex_mips = false;   // S3D_TEX_MIPS (off by default, see gx_render_init)
+static bool s_tex_mips = true;    // S3D_TEX_MIPS (on by default, see gx_render_init)
+static int s_tex_mip_max = 1;     // S3D_TEX_MIP_MAX: smallest level sampled with mips on
 static float s_tex_lod_bias;      // S3D_TEX_LODBIAS_X4 / 4
 static int s_dbg_mip;             // S3D_DBG_MIP: 0 off, N = every mipmapped texture sampled at level N-1 only
 // S3D_RT_DEDUP (MULTICORE_PLAN.md, "Render thread: redundant work"), bit 0:
@@ -277,15 +278,21 @@ bool gx_render_set_shader(shaderInstance_s* vsh) {
 }
 
 void gx_render_init(void) {
-    // Mipmapping is off by default: every texture is sampled at level 0. On
-    // the 240p top screen with half-size textures the GPU picked small levels
-    // a lot, where thin details smear into their surroundings: Ice Mountain's
-    // snowy rock showed dark triangles that moved with the camera (the snow
-    // band blended with the rock rows at levels 2-3), and distant surfaces
-    // turned pale (OPEN_BUGS 23). Level 0 everywhere looked right on hardware
-    // with no visible shimmer. S3D_TEX_MIPS=1 turns the mip chains back on
-    // (the game data still carries them)
-    s_tex_mips = cfg_bool("S3D_TEX_MIPS", false);
+    // Mipmapping is on by default since 2027-01-01, capped at level 1
+    // (S3D_TEX_MIP_MAX). From 2026-11-25 it was off: on the 240p top screen
+    // with half-size textures the GPU picked small levels a lot, where thin
+    // details smear into their surroundings: Ice Mountain's snowy rock showed
+    // dark triangles that moved with the camera (the snow band blended with
+    // the rock rows at levels 2-3), and distant surfaces turned pale
+    // (OPEN_BUGS 23). Capped at level 1 it measured -1 to -1.5 ms of frame in
+    // 3D at the hub (CITROGX_NOTES.md section 6). S3D_TEX_MIPS=0 samples
+    // level 0 everywhere again
+    // S3D_TEX_MIP_MAX (live, default 1): with mips on, the smallest level
+    // sampled. The Ice Mountain artifacts came from levels 2-3; level 1 halves
+    // the texels a minified surface reads (CitroGX's book, chapter 10: "use
+    // the small levels", the largest gain for the least work). -1 = all levels
+    s_tex_mips = cfg_bool("S3D_TEX_MIPS", true);
+    s_tex_mip_max = cfg_int("S3D_TEX_MIP_MAX", 1);
     s_tex_lod_bias = cfg_int("S3D_TEX_LODBIAS_X4", 0) / 4.0f;
     s_rt_dedup = cfg_int("S3D_RT_DEDUP", 5);
     s_dbg_mip = cfg_int("S3D_DBG_MIP", 0);
@@ -1410,6 +1417,8 @@ void gx_render_frame_begin(void) {
             s_eye_c = s_eye_clamp_c[clamp];
             s_stereo_ztest = cfg_int("S3D_STEREO_ZTEST", 1);
             s_tex_lod_bias = cfg_int("S3D_TEX_LODBIAS_X4", 0) / 4.0f;
+            s_tex_mips = cfg_bool("S3D_TEX_MIPS", true);  // live: bench A/B
+            s_tex_mip_max = cfg_int("S3D_TEX_MIP_MAX", 1);
             s_rt_dedup = cfg_int("S3D_RT_DEDUP", 5);
             g_rt_memo = cfg_int("S3D_RT_MEMO", 15);
             s_prep_fast = cfg_int("S3D_PREP_FAST", 7);
@@ -4057,7 +4066,9 @@ static void bind_decoded(int u, const GxTexObjData* obj) {
         C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
         C3D_TexSetLodBias(tex, s_tex_lod_bias);
         tex->maxLevel = (u8)(ti.levels - 1);
+        if (s_tex_mip_max >= 0 && tex->maxLevel > s_tex_mip_max) tex->maxLevel = (u8)s_tex_mip_max;
         tex->minLevel = 0;
+        PROF_COUNT("gx.tex_mip_binds", 1);
         if (s_dbg_mip > 0) {
             // Debug: one level only, to find which level looks wrong on hardware
             u8 l = (u8)(s_dbg_mip - 1 < ti.levels - 1 ? s_dbg_mip - 1 : ti.levels - 1);

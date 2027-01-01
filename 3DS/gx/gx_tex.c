@@ -917,6 +917,7 @@ int port_blend_textures(const void* src1, const void* src2, u32 w, u32 h, u32 fm
 #define TEX_VRAM_COLD        60            // Frames unused before a copy may make room
 
 static int s_tv_on = -1;
+static int s_tv_4bit = -1;  // S3D_TEX_VRAM_4BIT
 static u32 s_tv_cap, s_tv_reserve;
 static TexCacheEntry* s_tvq[TEX_VRAM_QUEUE];
 static u32 s_tvq_n;
@@ -926,8 +927,20 @@ static u32 s_tv_bound_vram, s_tv_bound_all;  // Bytes of textures bound per fram
 
 static u32 entry_bytes(const TexCacheEntry* e) {
     u32 total = 0;
-    for (int l = 0; l <= e->tex.maxLevel && l < 8; l++) total += level_bytes(&e->tex, l);
+    // The stored chain (e->levels), not tex.maxLevel: the bind path rewrites
+    // maxLevel (mips off or capped, S3D_TEX_MIP_MAX), and a copy sized from it
+    // would leave the levels a later bind samples outside the VRAM block
+    int levels = e->levels ? e->levels : 1;
+    for (int l = 0; l < levels && l < 8; l++) total += level_bytes(&e->tex, l);
     return (total + 15) & ~15u;
+}
+
+// ETC1, L4 and A4 (4 bits a texel). CitroGX's book (chapter 19): in its Wind
+// Waker port the New 3DS GPU hung in one room with 58 ETC1 and 13 L4 textures
+// in VRAM; a correct command list, and no hang with them in linear memory.
+// Cause unknown, so they stay in linear memory unless S3D_TEX_VRAM_4BIT=1
+static bool tex_is_4bit(const TexCacheEntry* e) {
+    return e->tex.fmt == GPU_ETC1 || e->tex.fmt == GPU_L4 || e->tex.fmt == GPU_A4;
 }
 
 static void tex_vram_drop(TexCacheEntry* e) {
@@ -965,6 +978,11 @@ static void tex_vram_use(TexCacheEntry* e, u32 frame) {
     if (e->vram_queued || e->vram_heat == 0xFFFF) return;
     if (++e->vram_heat >= TEX_VRAM_HEAT && s_tvq_n < TEX_VRAM_QUEUE) {
         u32 b = entry_bytes(e);
+        if (!s_tv_4bit && tex_is_4bit(e)) {
+            PROF_COUNT("tex.vram_4bit_kept", 1);
+            e->vram_heat = 0xFFFF;  // Until the switch changes
+            return;
+        }
         if (b < TEX_VRAM_MIN || b > TEX_VRAM_MAX || (osConvertVirtToPhys(e->tex.data) & 0x7F)) {
             e->vram_heat = 0xFFFF;  // Never
             return;
@@ -1018,6 +1036,21 @@ void gx_tex_vram_frame(void) {
     CFG_LIVE(first, cfg_int("S3D_TEX_VRAM_FIRST", 1));
     s_tv_cap = (u32)(cap_kb < 0 ? 0 : cap_kb) * 1024;
     s_tv_reserve = (u32)(reserve_kb < 0 ? 0 : reserve_kb) * 1024;
+    static int four = -1;
+    CFG_LIVE(four, cfg_int("S3D_TEX_VRAM_4BIT", 0));
+    if (four != s_tv_4bit) {
+        bool first_read = s_tv_4bit < 0;
+        s_tv_4bit = four;
+        if (!first_read) {
+            for (int i = 0; i < TEX_CACHE_SIZE; i++) {
+                TexCacheEntry* e = &s_cache[i];
+                if (!e->used || !tex_is_4bit(e)) continue;
+                if (!four) tex_vram_drop(e);
+                e->vram_heat = 0;
+            }
+        }
+        LOG_INFO("texvram", "4-bit textures (ETC1, L4, A4) %s", four ? "in VRAM too" : "kept in linear memory");
+    }
     if (on != s_tv_on) {
         if (on <= 0 && s_tv_on > 0) tex_vram_drop_all();
         s_tv_on = on;

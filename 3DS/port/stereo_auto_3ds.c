@@ -10,6 +10,7 @@
 // the next boot).
 
 #include <3ds.h>
+#include <string.h>
 #include "config.h"
 #include "log.h"
 #include "touchui_3ds.h"
@@ -33,7 +34,8 @@ typedef struct {
 static const ProfileKey s_profile[] = {
     { "S3D_SHADOWS", 0, 1 },
     // The menu's Shadows row (S3D_SHADOW_MODE, default High = 2) overrides
-    // S3D_SHADOWS, so 3D cuts it too (boot_default 2 = the new default)
+    // S3D_SHADOWS (boot_default 2 = the new default). Its 3D value is not
+    // this 0: stereo_shadow_mode() lowers it to S3D_STEREO_SHADOWS
     { "S3D_SHADOW_MODE", 0, 2 },
     { "S3D_FUR_MODE", 0, 1 },
     // Grass passes are off by default (no visual impact); env.txt may raise
@@ -52,6 +54,18 @@ static const ProfileKey s_profile[] = {
 static int s_boot[PROFILE_COUNT];
 static bool s_last_stereo;
 
+// Shadows with the slider up: S3D_STEREO_SHADOWS (default 1 = Low, the flat
+// decals: one quad per object; 2 = High, 0 = Off as before), never more than
+// the boot setting (Off in 2D stays Off in 3D). Shadows were cut to Off when
+// 3D ran at ~15 fps; Low costs about nothing
+static int stereo_value(u32 i) {
+    if (strcmp(s_profile[i].key, "S3D_SHADOW_MODE")) return s_profile[i].stereo_value;
+    int want = cfg_int("S3D_STEREO_SHADOWS", 1);
+    int boot = s_boot[i];
+    if (boot < 0) return 0;  // Mode unset: the S3D_SHADOWS entry (0) rules
+    return want < boot ? want : boot;
+}
+
 void stereo_auto_init(void) {
     for (u32 i = 0; i < PROFILE_COUNT; i++)
         s_boot[i] = cfg_int(s_profile[i].key, s_profile[i].boot_default);
@@ -66,7 +80,7 @@ void stereo_auto_frame(float slider) {
     s_last_stereo = stereo;
     if (stereo) {
         LOG_WARN("stereo", "3D on: applying the cut-effects profile");
-        for (u32 i = 0; i < PROFILE_COUNT; i++) cfg_set(s_profile[i].key, s_profile[i].stereo_value);
+        for (u32 i = 0; i < PROFILE_COUNT; i++) cfg_set(s_profile[i].key, stereo_value(i));
     } else {
         LOG_WARN("stereo", "3D off: restoring the boot quality settings");
         for (u32 i = 0; i < PROFILE_COUNT; i++) cfg_set(s_profile[i].key, s_boot[i]);

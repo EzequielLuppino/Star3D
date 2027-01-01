@@ -326,7 +326,9 @@ camera out of a comparison:
 
 A frozen scene runs less game code, so check the final frame rate with
 `freeze 0`. Example: `spot load hub`, then `bench 90 3 S3D_DL_VRAM 1 0`
-(textures in VRAM: `bench 90 4 S3D_TEX_VRAM 0 1`).
+(textures in VRAM: `bench 90 4 S3D_TEX_VRAM 0 1`; 4-bit textures in VRAM
+too: `bench 90 4 S3D_TEX_VRAM_4BIT 0 1`; mipmaps: `bench 90 4 S3D_TEX_MIPS 0 1`;
+shadows: `bench 90 3 S3D_SHADOW_MODE 0 1 2`).
 
 Console gotchas (both cost debugging time):
 
@@ -401,8 +403,10 @@ original game have no visual impact on the 3DS and are always skipped
 (`S3D_LOD`, independent of Grass quality) is High (the game's full draw
 ranges), Mid (half) or Low (30%): farther objects are not drawn. Shadows
 (`S3D_SHADOW_MODE`) is High (the GameCube's projected shadows and the
-per-caster render-to-texture passes), Low (flat terrain-hugging decals: one
-cheap quad per object, the default) or Off. The decals follow the LOD
+per-caster render-to-texture passes, the default), Low (flat
+terrain-hugging decals: one cheap quad per object) or Off. With the 3D slider
+up, shadows drop to Low (`S3D_STEREO_SHADOWS`, default 1; 2 keeps High, 0 is
+the old Off), never above the 2D setting. The decals follow the LOD
 settings (only rendered objects cast them, fading with their renderAlpha);
 env.txt can still set the old `S3D_SHADOWS`/`S3D_SHADOW_DECALS` switches,
 which apply while the mode is unset.
@@ -414,14 +418,14 @@ caustics on, heat haze on, texture LOD 0, texture resolution Full, lean
 shaders "fast math" and the debug mip level off. `S3D_MENU_ADVANCED=1` in
 `env.txt` lists them again.
 
-Mipmapping is off (`S3D_TEX_MIPS`, default 0): every texture is drawn from
-its full-size image. On the 240p top screen the GPU otherwise picked the
-small mip levels a lot, where thin details smear into their surroundings,
-for example dark triangles on Ice Mountain's snowy rocks that moved with the
-camera, and pale distant ground. "Texture resolution" and "Texture blur" only
-work on the mip levels, so they do nothing now and are hidden.
-`S3D_TEX_MIPS=1` in `env.txt` turns mipmapping back on; the game data still
-has the mip levels.
+Mipmapping is on (`S3D_TEX_MIPS`, default 1), but only down to the
+half-size level (`S3D_TEX_MIP_MAX`, default 1; -1 = every level). The
+smaller levels are where thin details smeared into their surroundings in
+the past, for example dark triangles on Ice Mountain's snowy rocks that
+moved with the camera. Capped this way it saves 1-1.5 ms a frame in 3D at
+the hub. `S3D_TEX_MIPS=0` in `env.txt` draws every texture from its
+full-size image again. "Texture resolution" and "Texture blur" work on the
+mip levels and stay hidden.
 `S3D_RT_DELTA=0` switches the state deltas off (the old per-setter recording),
 and `S3D_RT_DELTA=2` in a PROFILE build records every setter as well and
 checks each delta against the replayed state, logging any mismatch.

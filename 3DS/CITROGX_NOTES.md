@@ -153,8 +153,9 @@ texture matrix would fix it), and `texels past 32768` warnings for the first
 `S3D_DBG_UV_LOG` (8) draws. Azahar: none at the hub. A fix only if the check
 finds such draws on the console.
 
-**Mip spikes** (small levels picking up the texture's last row): does not
-apply while mipmapping stays off (`S3D_TEX_MIPS=0`).
+**Mip spikes** (small levels picking up the texture's last row): mipmapping
+is on again since section 6, capped at level 1, where a shape has to reach
+the image's edge at half size to show it. Not seen yet.
 
 ## 5. Their cost formula (chapter 10)
 
@@ -166,3 +167,85 @@ From 3,539 draws on a New 3DS. Useful to rank our ideas before building:
 | One vertex with a 130-instruction program | 49 pixels |
 | One command list | 11,000 pixels |
 | 1 KB of texels from main memory | 232 pixels |
+
+## 6. Second pass (2027-01-01, commit 69a0e33 of CitroGX)
+
+Three more items from the book, built and checked in Azahar. The console
+numbers are still to take.
+
+**4-bit textures stay in linear memory (chapter 19).** In their Wind Waker
+port the New 3DS GPU hung in one room with 58 ETC1 and 13 L4 textures in
+VRAM, with a correct command list, and ran on with them in linear memory.
+The cause is unknown. gx_tex.c now keeps ETC1, L4 and A4 out of the VRAM
+copies: `S3D_TEX_VRAM_4BIT` (live, default 0; 1 = the old behavior, 0 drops
+the 4-bit copies at once). Counter `tex.vram_4bit_kept`. Cost in Azahar at
+the Fox spot: 75 of 193 KB bound per frame from VRAM, against 185 of 193 KB
+with 4-bit textures allowed. The console A/B decides how much of the 3D gain
+(-5.2 ms) is left. We never saw the hang ourselves.
+
+VRAM copies are now sized from the stored mip chain (`e->levels`), not from
+`tex.maxLevel`: the bind path rewrites maxLevel (0 with mips off), so the
+copies held level 0 only, and mips switched on later would have read past
+the VRAM block.
+
+**Mipmaps, capped (chapter 10, rule 3: "use the small levels").** Mipmapping
+has been off since 2026-11-25 (OPEN_BUGS 23): Ice Mountain's rock, a 256x64
+texture with a thin snow band, blended into dark triangles at levels 2-3.
+`S3D_TEX_MIPS` is live now (bench A/B), and `S3D_TEX_MIP_MAX` (live, default
+1) is the smallest level sampled: level 1 halves the texels a minified
+surface reads and stays away from levels 2-3; -1 = the whole chain. Counter
+`gx.tex_mip_binds`. Azahar, Fox spot: off / capped at 1 / whole chain look
+the same at screen size (489 and 1,038 of 96,000 pixels differ by more than
+3%, the frozen scene's own noise is 196). An 8-stop warp tour with mips on
+showed nothing wrong. On by default since the console benches below (the
+user's choice, 2027-01-01); Ice Mountain still to look at on the console.
+
+**Shadows (chapter 25).** The book's main advice, a simple model for the
+shadow picture, is already in the game: `objRenderShadow` draws a model's
+own shadow display lists when the model file has them. What we changed is
+3D: the 3D profile (stereo_auto_3ds.c) used to turn shadows off; it now
+drops them to Low, the one-quad decals (`S3D_STEREO_SHADOWS`, default 1; 2 =
+High, 0 = Off; never above the 2D setting). Azahar, Fox spot, 2D: High adds
+30 draws (324 -> 354) and ~2,850 triangles (21,160 -> 24,000) per frame; the
+caster picture of Fox is redrawn about every other frame
+(`shadow.tex_drawn`). Not done: their depth offsets against shadow
+flicker (we have no report of it) and the PICA's depth shadow maps (not in
+CitroGX 1.0 either).
+
+Found on the way, older than this work (the GitHub build 3fcd39f does the
+same): in Azahar, Shadows High draws no visible shadow under Fox at the Fox
+and hub spots, where Low does. At the warp statue High shows Fox's detailed
+shadow. To check on the console.
+
+**Console (New 3DS XL, 2027-01-01), frozen hub spot, 90-frame rounds.**
+The same spot on two boots drifts by up to ~1 ms, so compare within a table.
+
+GitHub build 3fcd39f against this build (BD0FAFFB, defaults: 4-bit textures
+out of VRAM, mips off, Low shadows in 3D where the old build had none):
+
+| | 3D frame | 3D GPU | 2D frame | 2D GPU |
+|---|---:|---:|---:|---:|
+| 3fcd39f | 45.39 ms | 38.55 ms | 36.74 ms | 27.15 ms |
+| BD0FAFFB | 39.04 ms | 31.14 ms | 35.89 ms | 23.24 ms |
+| + mips (capped at 1) | 38.09 ms | 30.19 ms | 35.66 ms | 22.10 ms |
+| + mips + 4-bit in VRAM | 37.83 ms | 30.54 ms | 36.18 ms | 22.10 ms |
+
+3D: 22.0 -> 25.6 fps with the defaults. 2D stays CPU-bound (the GPU drops
+by 4 ms, the frame by less than 1 ms). Single-switch benches on the earlier
+boot: `S3D_TEX_VRAM_4BIT` 0 / 1 = 39.72 / 37.47 ms in 3D (the second boot
+gave 1.0 ms), 36.29 / 36.24 ms in 2D; `S3D_TEX_MIPS` 0 / 1 = 40.42 / 38.90
+ms in 3D, 36.46 / 35.88 ms in 2D.
+
+Shadows (`S3D_SHADOW_MODE` 0 / 1 / 2 = Off / Low / High):
+
+| | Off | Low | High |
+|---|---:|---:|---:|
+| 3D frame | 40.02 ms | 39.86 ms | 46.72 ms |
+| 2D frame | 31.48 ms | 32.43 ms | 36.17 ms |
+
+Low is free in 3D and 1 ms in 2D. High costs 6.7 ms in 3D and 3.7 ms in
+2D, the largest 2D cost found in this pass.
+
+User's choice after these numbers: mipmaps on by default (capped at level
+1), 4-bit textures stay out of VRAM (`S3D_TEX_VRAM_4BIT=0`).
+Build 1B0C6811 (these defaults): the user saw no visual bugs on the console.
